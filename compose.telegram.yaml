@@ -1,0 +1,21 @@
+services:
+  antiscam-telegram:
+    build:
+      context: .
+      dockerfile: Dockerfile.telegram
+    image: antiscam-telegram:pilot
+    container_name: antiscam-telegram
+    restart: unless-stopped
+    environment:
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:?Define TELEGRAM_BOT_TOKEN in .env}
+    volumes:
+      - ./data/telegram:/app/data/telegram:ro
+      - ./data/global.yaml:/app/data/global.yaml:ro
+    read_only: true
+    tmpfs:
+      - /tmp
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

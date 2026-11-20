@@ -1,24 +1,25 @@
-# Resilient GitHub ban sync
+# Clean up and commit pending changes
 
-Goal: handle an unavailable GitHub source without misleading reports or stopping scheduled imports.
+Goal: record the already deployed Discord fixes, GitHub source switch, shared text filters, and Telegram observation pilot as four focused commits.
 
-Acceptance: unavailable/empty sources report failure, partial downloads report partial sync, notification failures do not stop future runs, requests have a 30-second total timeout, existing bans remain intact, and daily retries continue.
+Acceptance:
+- Keep runtime behavior, server/group configs, credentials, and running containers unchanged.
+- Clean up only the pending changes and their documentation; preserve all authorized work.
+- Existing regressions, both isolated integration runners, Ruff, and diff checks pass; integration runs produce JSON artifacts.
+- Split shared files through the Git index so each commit has a coherent scope; finish with a clean worktree and no push.
 
-- [x] Trace source fetch, database writes, notification paths, and scheduler behavior.
-- [x] Implement bounded requests, accurate outcomes, and independent notification error handling.
-- [x] Add focused failure/recovery regressions; run checks and review diff.
-- [x] Restart existing bot and verify unavailable-source reporting and continued operation.
+Steps:
+- [x] Inspect the worktree, dependencies, deployment state, and commit boundaries.
+- [x] Clean up pending code/docs without changing detection or moderation behavior.
+- [x] Run verification and review the staged content.
+- [x] Commit Discord fixes, GitHub source switch, shared filters, and Telegram pilot; verify the final tree.
 
-Constraints: preserve existing dirty changes/configuration and daily schedule; no source changes or ban removals. Native update_plan is unavailable.
+Constraints: Telegram noise/measurement changes and Discord health-check expansion remain deferred. No new unit tests, features, runtime changes, restarts, or external messages. Native update_plan is unavailable in this session; PLAN.md does not update Dock.
 
-Verification: all 37 tests pass in a network-disabled read-only container, including actual scheduled recovery after both notification channels fail. Full configured Ruff and diff checks pass. Source/account and runtime configuration unchanged.
+Deployment context: Discord loaded these changes on November 19 and successfully imported from imimim-alchemix/skmrs. Telegram has run the observation pilot since November 7. Runtime configs and audit artifacts are excluded from Git.
 
-Deployment: bot restarted successfully, loaded all four cogs, synced 40 commands, connected to 10 guilds and initialized Gemini. Live GitHub 404 now reports source unavailable, existing bans retained, next attempt in 24 hours; no notification failures observed.
+Cleanup: removed trailing whitespace in the new shared helper and a leftover blank block in the modified command; updated the README lint command and clarified access-check output. Shared filter function ASTs match their original Discord definitions. No runtime behavior changed.
 
-Review and commit:
-- [x] Review importer, failure outcomes, scheduler recovery and test assertions for scope/correctness.
-- [x] Run final checks and commit only the sync fix, its regressions and this plan.
+Verification: 37 regressions, Discord SQLite/YAML/HTTP/UI integration, and the isolated real-PTB/HTTP Telegram integration passed; Ruff safe-fix and non-mutating checks plus diff checks passed. Repeatable JSON artifacts are in `/tmp/antiscam-commit-cleanup-20261120/`.
 
-Review correction: reset report mocks between failure cases and assert exactly one report per channel, preventing a previous case from hiding a missing notification. Removed a stale comment and simplified a mock import. Earlier URL-whitelist support and test-pruning changes remain separate.
-
-Final validation: 37 tests passed in the isolated production image; configured Ruff and diff checks passed. No behavior changes were needed during review.
+Outcome: recorded four focused local commits, with associated verification/docs. The GitHub switch is isolated from streaming-import changes, and the shared filter extraction precedes the Telegram worker. Verified source hashes still match both integration artifacts; runtime data/secrets are excluded. Worktree was clean after the four commits; this completion note is included in the final commit. No push or container restart.

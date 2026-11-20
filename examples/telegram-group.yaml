@@ -1,0 +1,31 @@
+# Copy to data/telegram/groups/<group_id>.yaml. Changes apply on the next update.
+chat_id: null                         # Negative Telegram group/supergroup ID.
+name: Flex
+enabled: false                       # Set true after filling chat_id.
+use_global_keywords: true            # Add data/global.yaml's global_keywords.
+whitelisted_user_ids: []              # Trusted non-admin Telegram user IDs.
+
+screening:
+  messages: true                      # Text, captions and hidden link targets.
+  edits: true                         # Edited messages; independent of messages.
+  joins: true                         # New members and join requests, when delivered.
+  names: true                         # Username and display name on screened events.
+  bios: true                          # Join-request bio or getChat, when accessible.
+  skip_admins: true                    # Discover owner/admins automatically.
+  bio_cache_seconds: 300              # 0 disables caching; maximum 3600.
+  custom_emoji_threshold: 0           # 0 disables; Yearn pilot flags 10+ custom emoji.
+
+alerts:
+  chat_id: null                       # Null = local logs only. No public replies.
+  message_thread_id: null             # Optional topic in the alert supergroup.
+
+# Same keyword schema as Discord. Local and shared global rules both apply.
+# Trusted URL patterns apply within their own ruleset, as on Discord.
+keywords:
+  username_keywords:
+    substring: []
+    smart: []
+  bio_and_message_keywords:
+    simple_keywords: []
+    regex_patterns: []
+    whitelisted_domains_regex: []

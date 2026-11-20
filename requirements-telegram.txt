@@ -1,0 +1,5 @@
+python-telegram-bot==22.8
+pydantic>=2,<3
+python-dotenv
+unidecode
+ruamel.yaml
