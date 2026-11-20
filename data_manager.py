@@ -5,6 +5,8 @@ import json
 import logging
 import hashlib
 import asyncio
+import tempfile
+from datetime import datetime, timezone
 from weakref import WeakValueDictionary
 import aiosqlite
 from typing import Optional
@@ -139,10 +141,23 @@ def _read_yaml(path: str) -> Optional[CommentedMap]:
     return data
 
 
-def _write_yaml(path: str, data: CommentedMap) -> None:
+def _atomic_write(path, writer) -> None:
+    """Replace a complete file only after serialization succeeds."""
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, 'w', encoding='utf-8') as f:
-        _yaml.dump(data, f)
+    fd, temporary = tempfile.mkstemp(prefix=".antiscam-", dir=os.path.dirname(path))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            if os.path.exists(path):
+                os.fchmod(stream.fileno(), os.stat(path).st_mode & 0o777)
+            writer(stream)
+        os.replace(temporary, path)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+
+
+def _write_yaml(path: str, data: CommentedMap) -> None:
+    _atomic_write(path, lambda stream: _yaml.dump(data, stream))
 
 
 def ensure_runtime_dirs() -> None:
@@ -522,21 +537,41 @@ async def save_sync_status(data: dict):
         with open(SYNC_STATUS_FILE, 'w', encoding='utf-8') as f:
             json.dump(data, f, indent=4)
 
+def _read_fed_stats():
+    if os.path.exists(FED_STATS_FILE):
+        with open(FED_STATS_FILE, encoding="utf-8") as stream:
+            try:
+                return json.load(stream)
+            except json.JSONDecodeError:
+                pass
+    return {}
+
+
 async def load_fed_stats():
     async with stats_lock:
-        if os.path.exists(FED_STATS_FILE):
-            with open(FED_STATS_FILE, 'r') as f:
-                try:
-                    return json.load(f)
-                except json.JSONDecodeError:
-                    return {}
-        return {}
+        return _read_fed_stats()
 
-async def save_fed_stats(data: dict):
+
+async def update_fed_stats(origin_id: int, received_ids, *, unban: bool = False):
+    """Commit one action against the latest counters, after network propagation."""
     async with stats_lock:
-        ensure_runtime_dirs()
-        with open(FED_STATS_FILE, 'w') as f:
-            json.dump(data, f, indent=4)
+        stats = _read_fed_stats()
+        month = datetime.now(timezone.utc).strftime("%Y-%m")
+        origin = stats.setdefault(str(origin_id), {})
+        key = "unbans_initiated_lifetime" if unban else "bans_initiated_lifetime"
+        origin[key] = origin.get(key, 0) + 1
+        monthly = origin.setdefault("monthly_unbanned" if unban else "monthly_initiated", {})
+        monthly[month] = monthly.get(month, 0) + 1
+        global_stats = stats.setdefault("global", {})
+        global_stats["total_federated_actions_lifetime"] = global_stats.get("total_federated_actions_lifetime", 0) + 1
+        for guild_id in received_ids:
+            received = stats.setdefault(str(guild_id), {})
+            received["bans_received_lifetime"] = max(0, received.get("bans_received_lifetime", 0) + (-1 if unban else 1))
+            if not unban:
+                monthly = received.setdefault("monthly_received", {})
+                monthly[month] = monthly.get(month, 0) + 1
+        _atomic_write(FED_STATS_FILE, lambda stream: json.dump(stats, stream, indent=4))
+
 
 async def load_keywords(*, refresh: bool = False):
     async with keywords_lock:
@@ -578,40 +613,30 @@ async def load_keywords(*, refresh: bool = False):
         _keywords_cache_source = "yaml"
         return keywords_data
 
-async def save_keywords(keywords_data: dict):
+async def save_keywords(keywords_data: dict, *, guild_id: int | str | None = None):
+    """Save one local ruleset, or global rules only; leave other configuration intact."""
     async with keywords_lock:
         ensure_runtime_dirs()
-        global _keywords_cache, _keywords_cache_mtime
-        # If YAML config doesn't exist yet, fall back to legacy JSON to avoid data loss.
+        global _keywords_cache, _keywords_cache_mtime, _keywords_cache_source
         if not os.path.exists(GLOBAL_CONFIG_FILE) and os.path.exists(LEGACY_KEYWORDS_FILE):
-            with open(LEGACY_KEYWORDS_FILE, 'w', encoding='utf-8') as f:
-                json.dump(keywords_data, f, indent=4)
-            logger.warning("Saved keywords to legacy JSON because YAML config is missing.")
-            _keywords_cache = keywords_data
-            _keywords_cache_mtime = _legacy_mtime(LEGACY_KEYWORDS_FILE)
-            global _keywords_cache_source
-            _keywords_cache_source = "legacy"
-            return
-
-        global_yaml = _read_yaml(GLOBAL_CONFIG_FILE) or CommentedMap()
-        global_yaml["global_keywords"] = keywords_data.get("global_keywords", {})
-
-        if "server_name_to_id" in keywords_data:
-            global_yaml["server_name_to_id"] = keywords_data.get("server_name_to_id", {})
-
-        _write_yaml(GLOBAL_CONFIG_FILE, global_yaml)
-
-        per_server = keywords_data.get("per_server_keywords", {})
-        for guild_id_str, ruleset in per_server.items():
-            server_path = os.path.join(SERVERS_CONFIG_DIR, f"{guild_id_str}.yaml")
-            server_yaml = _read_yaml(server_path) or CommentedMap()
-            server_yaml["guild_id"] = int(guild_id_str)
-            server_yaml["keywords"] = ruleset
-            _write_yaml(server_path, server_yaml)
-
-        _keywords_cache = keywords_data
-        _keywords_cache_mtime = _compute_yaml_mtime()
-        _keywords_cache_source = "yaml"
+            _atomic_write(LEGACY_KEYWORDS_FILE, lambda stream: json.dump(keywords_data, stream, indent=4))
+        elif guild_id is None:
+            data = _read_yaml(GLOBAL_CONFIG_FILE) or CommentedMap()
+            data["global_keywords"] = keywords_data.get("global_keywords", {})
+            GlobalConfigModel.model_validate(data)
+            _write_yaml(GLOBAL_CONFIG_FILE, data)
+        else:
+            guild_id = str(int(guild_id))
+            path = os.path.join(SERVERS_CONFIG_DIR, f"{guild_id}.yaml")
+            data = _read_yaml(path) or CommentedMap()
+            data["guild_id"] = int(guild_id)
+            data["keywords"] = keywords_data["per_server_keywords"][guild_id]
+            ServerConfigModel.model_validate(data)
+            _write_yaml(path, data)
+        _keywords_cache = None
+        _keywords_cache_mtime = None
+        _keywords_cache_source = None
+    await load_keywords(refresh=True)
 
 
 def get_cache_state() -> dict:
@@ -638,21 +663,22 @@ def load_system_prompt() -> str:
     with open(SYSTEM_PROMPT_FILE, 'r', encoding='utf-8') as f:
         return f.read()
 
-async def db_search_bans(query: str):
-    """Searches bans by User ID or Username (partial match). Returns list of (id, data_dict)."""
+async def db_search_bans(query: str, *, limit: int = 5, offset: int = 0):
+    """Fetch a bounded, deterministic page and its current total match count."""
     async with aiosqlite.connect(DB_FILE) as db:
         db.row_factory = aiosqlite.Row
-
-        if query.isdigit():
-            sql = "SELECT * FROM bans WHERE user_id = ?"
-            params = (query,)
-        else:
-            sql = "SELECT * FROM bans WHERE username LIKE ?"
-            params = (f"%{query}%",)
-
-        async with db.execute(sql, params) as cursor:
+        await db.execute("BEGIN")  # Keep count and page in one short read snapshot.
+        condition = "user_id = ?" if query.isdigit() else "username LIKE ?"
+        params = (query,) if query.isdigit() else (f"%{query}%",)
+        async with db.execute(f"SELECT COUNT(*) FROM bans WHERE {condition}", params) as cursor:
+            total = (await cursor.fetchone())[0]
+        offset = min(offset, max(0, (total - 1) // limit) * limit)
+        async with db.execute(
+            f"SELECT user_id, username, origin_guild_name, reason FROM bans WHERE {condition} "
+            "ORDER BY user_id LIMIT ? OFFSET ?", (*params, limit, offset)
+        ) as cursor:
             rows = await cursor.fetchall()
-            return [(row['user_id'], dict(row)) for row in rows]
+        return [(row["user_id"], dict(row)) for row in rows], total
 
 async def db_get_all_bans():
     """Fetches ALL bans. Use carefully for Onboarding. Returns dict {id: data}."""

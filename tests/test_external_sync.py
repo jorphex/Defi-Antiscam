@@ -25,8 +25,15 @@ class Response:
     async def json(self):
         return self.data
 
-    async def text(self):
-        return self.data
+    @property
+    def content(self):
+        return self
+
+    def __aiter__(self):
+        async def lines():
+            for line in self.data.splitlines():
+                yield line.encode()
+        return lines()
 
 
 class ExternalSyncTests(unittest.IsolatedAsyncioTestCase):
@@ -103,6 +110,7 @@ class ExternalSyncTests(unittest.IsolatedAsyncioTestCase):
         imported = asyncio.Event()
 
         async def import_records(rows):
+            loop.stop()
             imported.set()
             return 1
 

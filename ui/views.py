@@ -671,19 +671,13 @@ class OnboardView(discord.ui.View):
         await interaction.response.edit_message(content="Onboarding cancelled.", view=self, embed=None)
 
 
-class LookupPaginatorView(discord.ui.View):
-    def __init__(self, author: discord.User, query: str, results: list):
+class PaginatorView(discord.ui.View):
+    def __init__(self, author: discord.User, total_pages: int = 1):
         super().__init__(timeout=300.0)
         self.author = author
-        self.query = query
-        self.results = results
-        
         self.current_page = 0
-        self.items_per_page = 5
-        self.total_pages = (len(self.results) - 1) // self.items_per_page + 1
-
-        mentioned_users = [discord.Object(id=int(user_id)) for user_id, data in self.results]
-        self.allowed = discord.AllowedMentions(users=mentioned_users)
+        self.total_pages = max(1, total_pages)
+        self._page_lock = asyncio.Lock()
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         if interaction.user.id != self.author.id:
@@ -691,48 +685,92 @@ class LookupPaginatorView(discord.ui.View):
             return False
         return True
 
-    def create_embed(self) -> discord.Embed:
-        """Creates the embed for the current page."""
-        start_index = self.current_page * self.items_per_page
-        end_index = start_index + self.items_per_page
-        page_results = self.results[start_index:end_index]
-
-        embed = discord.Embed(
-            title=f"Ban List Search Results for \"{self.query}\"",
-            description=f"Found **{len(self.results)}** matching record(s).",
-            color=discord.Color.blue()
-        )
-
-        page_content = []
-        for user_id, data in page_results:
-            username = data.get("username_at_ban") or data.get("username") or "N/A"
-            entry = (
-                f"**Username:** {username}\n"
-                f"**User ID:** `{user_id}`\n"
-                f"**Origin:** {data.get('origin_guild_name', 'N/A')}\n"
-                f"**Reason:** {data.get('reason', 'N/A')}"
-            )
-            page_content.append(entry)
-        
-        embed.description += "\n\n" + "\n--------------------\n".join(page_content)
+    def finish_embed(self, embed):
         embed.set_footer(text=f"Page {self.current_page + 1} of {self.total_pages}")
-        
         self.prev_button.disabled = self.current_page == 0
         self.next_button.disabled = self.current_page >= self.total_pages - 1
-        
         return embed
 
-    @discord.ui.button(label="◄ Previous", style=discord.ButtonStyle.secondary, custom_id="lookup_prev")
-    async def prev_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if self.current_page > 0:
-            self.current_page -= 1
-            await interaction.response.edit_message(embed=self.create_embed(), view=self, allowed_mentions=self.allowed)
+    async def show_page(self, interaction, step):
+        await interaction.response.defer()
+        async with self._page_lock:
+            self.current_page = min(max(0, self.current_page + step), self.total_pages - 1)
+            embed = await self.create_embed()
+            await interaction.edit_original_response(embed=embed, view=self, allowed_mentions=discord.AllowedMentions.none())
 
-    @discord.ui.button(label="Next ►", style=discord.ButtonStyle.secondary, custom_id="lookup_next")
+    @discord.ui.button(label="◄ Previous", style=discord.ButtonStyle.secondary)
+    async def prev_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self.show_page(interaction, -1)
+
+    @discord.ui.button(label="Next ►", style=discord.ButtonStyle.secondary)
     async def next_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if self.current_page < self.total_pages - 1:
-            self.current_page += 1
-            await interaction.response.edit_message(embed=self.create_embed(), view=self, allowed_mentions=self.allowed)
+        await self.show_page(interaction, 1)
+
+
+def _embed_text_pages(text):
+    pages = []
+    while text:
+        end = min(len(text), 3800)
+        if end < len(text):
+            end = text.rfind("\n", 0, end) + 1 or end
+        pages.append(text[:end])
+        text = text[end:]
+    return pages
+
+
+def _lookup_record(user_id, data, *, snippet=False):
+    fields = [("Username", data.get("username") or "N/A", 80),
+              ("User ID", str(user_id), 64),
+              ("Origin", data.get("origin_guild_name") or "N/A", 80),
+              ("Reason", data.get("reason") or "N/A", 450)]
+    lines = []
+    for label, value, limit in fields:
+        value = str(value)
+        if snippet and len(value) > limit:
+            value = value[:limit - 1] + "…"
+        if label == "User ID":
+            value = f"`{value}`"
+        lines.append(f"**{label}:** {value}")
+    return "\n".join(lines)
+
+
+class KeywordPaginatorView(PaginatorView):
+    def __init__(self, author, title, text):
+        self.title = title[:256]
+        self.pages = _embed_text_pages(text) or ["No keywords configured."]
+        super().__init__(author, len(self.pages))
+
+    async def create_embed(self):
+        return self.finish_embed(discord.Embed(title=self.title, description=self.pages[self.current_page], color=discord.Color.blue()))
+
+
+class LookupPaginatorView(PaginatorView):
+    def __init__(self, author: discord.User, query: str):
+        super().__init__(author)
+        self.query = query
+        self.results = []
+        self.items_per_page = 5
+
+    async def create_embed(self):
+        exact_id = self.query.isdigit()
+        self.results, total = await data_manager.db_search_bans(
+            self.query, limit=self.items_per_page, offset=0 if exact_id else self.current_page * self.items_per_page)
+        if exact_id and self.results:
+            user_id, data = self.results[0]
+            pages = _embed_text_pages(_lookup_record(user_id, data))
+            self.total_pages = len(pages)
+            self.current_page = min(self.current_page, self.total_pages - 1)
+            description = pages[self.current_page]
+        else:
+            self.total_pages = max(1, (total + self.items_per_page - 1) // self.items_per_page)
+            self.current_page = min(self.current_page, self.total_pages - 1)
+            entries = [_lookup_record(user_id, data, snippet=True) for user_id, data in self.results]
+            description = (f"Found **{total}** matching record(s). "
+                           "Use `/lookup <User ID>` for the full record.\n\n" + "\n--------------------\n".join(entries))
+        embed = discord.Embed(title=f'Ban List Search Results for "{self.query}"'[:256],
+                              description=description, color=discord.Color.blue())
+        return self.finish_embed(embed)
+
 
 class AnnouncementModal(discord.ui.Modal, title="New System Announcement"):
     def __init__(self, bot: 'AntiScamBot'):

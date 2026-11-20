@@ -79,3 +79,11 @@ ruff check antiscam.py config.py data_manager.py llm_handler.py screening_handle
 ```
 
 Tests mock Discord/Gemini and use temporary databases; no bot login is needed.
+
+Run the isolated integration scenario for config edits, UI pagination, federation statistics, and streaming imports:
+
+```bash
+python -B tests/e2e/verify_tightening.py --artifact /tmp/antiscam-tightening.json
+```
+
+It uses temporary YAML/SQLite files and a local HTTP server, with Discord actions simulated. The JSON report records outcomes and source hashes; no production data or external services are accessed.

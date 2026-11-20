@@ -4,6 +4,7 @@ import discord
 from discord.ext import commands, tasks
 import os
 import aiohttp
+from aiohttp.http_exceptions import LineTooLong
 import json
 import fnmatch
 from datetime import datetime, timezone
@@ -23,6 +24,7 @@ REPO_NAME = "scraped_bios"      # The name of the repository
 USER_ID_TO_PING = 369605002613751818
 CHANNEL_ID_TO_SEND = 1416358313708486748
 GITHUB_REQUEST_TIMEOUT = aiohttp.ClientTimeout(total=30)
+IMPORT_BATCH_SIZE = 1000
 
 class BackgroundTasks(commands.Cog):
     def __init__(self, bot: 'AntiScamBot'):
@@ -53,7 +55,7 @@ class BackgroundTasks(commands.Cog):
         new_users_added_count = 0
         total_profiles_scanned = 0
         bot_profiles_skipped = 0
-        current_db_count = 0
+        current_db_count = None
 
         headers = {
             "Authorization": f"token {GITHUB_TOKEN}",
@@ -61,7 +63,7 @@ class BackgroundTasks(commands.Cog):
         }
 
         try:
-            async with aiohttp.ClientSession(headers=headers, timeout=GITHUB_REQUEST_TIMEOUT) as session:
+            async with aiohttp.ClientSession(headers=headers, timeout=GITHUB_REQUEST_TIMEOUT, read_bufsize=64 * 1024) as session:
                 # Step 1: Get the list of files
                 api_url = f"https://api.github.com/repos/{REPO_OWNER}/{REPO_NAME}/contents/"
                 async with session.get(api_url) as response:
@@ -88,103 +90,87 @@ class BackgroundTasks(commands.Cog):
                 
                 logger.info(f"BACKGROUND TASK: Found {len(jsonl_files)} files to process: {jsonl_files}")
 
-                # Use a dict to ensure uniqueness within this specific sync session
-                unique_import_users = {}
                 bot_owner_id = self.bot.config.get("bot_owner_id", 0)
-                whitelisted_user_ids = data_manager.get_whitelisted_user_ids(self.bot.config)
+                existing_ban_count = await data_manager.db_get_ban_count()
+                batch = {}
+
+                async def flush_batch():
+                    nonlocal new_users_added_count
+                    exempt = data_manager.get_whitelisted_user_ids(self.bot.config)
+                    rows = [row for row in batch.values() if int(row[0]) not in exempt]
+                    new_users_added_count += await data_manager.db_bulk_import_bans(rows)
+                    batch.clear()
 
                 failed_files = 0
                 downloaded_files = 0
-                # Continue importing available files when another download fails.
+                invalid_rows = 0
                 for file_path in jsonl_files:
                     raw_url = f"https://raw.githubusercontent.com/{REPO_OWNER}/{REPO_NAME}/main/{file_path}"
-                    
                     try:
                         async with session.get(raw_url) as response:
                             if response.status != 200:
-                                logger.error(f"BACKGROUND TASK: Failed to fetch raw file content for '{file_path}'. Status: {response.status}")
+                                logger.error("BACKGROUND TASK: Failed to download %s (HTTP %s)", file_path, response.status)
                                 failed_files += 1
                                 continue
-                            content_str = await response.text()
-                    except (aiohttp.ClientError, TimeoutError) as exc:
+                            # aiohttp bounds its line buffer; oversized lines fail this file safely.
+                            async for raw_line in response.content:
+                                if not raw_line.strip():
+                                    continue
+                                try:
+                                    profile = json.loads(raw_line)
+                                    if not isinstance(profile, dict):
+                                        raise ValueError("Expected a profile object")
+                                    total_profiles_scanned += 1
+                                    if profile.get("bot", False):
+                                        bot_profiles_skipped += 1
+                                        continue
+                                    user_id = str(profile.get("user_id") or "")
+                                    if not user_id.isascii() or not user_id.isdigit() or int(user_id) <= 0:
+                                        raise ValueError("Invalid user ID")
+                                    user_id = str(int(user_id))
+                                    username = profile.get("username") or profile.get("global_name") or "N/A"
+                                    if not isinstance(username, str):
+                                        raise ValueError("Invalid username")
+                                except (ValueError, UnicodeError):
+                                    invalid_rows += 1
+                                    continue
+                                batch.setdefault(user_id, (
+                                    user_id, username,
+                                    "Added via automated external list sync.", 0, "External Import (imimim)",
+                                    bot_owner_id, datetime.now(timezone.utc).isoformat(), "N/A"
+                                ))
+                                if len(batch) >= IMPORT_BATCH_SIZE:
+                                    await flush_batch()
+                        downloaded_files += 1
+                    except (aiohttp.ClientError, TimeoutError, ValueError, LineTooLong) as exc:
                         failed_files += 1
                         logger.warning("BACKGROUND TASK: Failed to download %s: %s", file_path, type(exc).__name__)
-                        continue
-                    downloaded_files += 1
-                    
-                    for line in content_str.splitlines():
-                        line = line.strip()
-                        if not line:
-                            continue
-                        try:
-                            profile = json.loads(line)
-                            total_profiles_scanned += 1
-                            if profile.get("bot", False):
-                                bot_profiles_skipped += 1
-                                continue
-
-                            user_id_raw = profile.get("user_id")
-
-                            if not user_id_raw:
-                                continue
-
-                            user_id = str(user_id_raw)
-                            if int(user_id) in whitelisted_user_ids:
-                                continue
-                            
-                            # Skip if we already processed this ID in this loop
-                            if user_id in unique_import_users:
-                                continue
-
-                            # Tuple order: (user_id, username, reason, origin_id, origin_name, mod_id, timestamp, bio)
-                            unique_import_users[user_id] = (
-                                user_id,
-                                profile.get("username") or profile.get("global_name") or "N/A",
-                                "Added via automated external list sync.",
-                                0, # origin_guild_id
-                                "External Import (imimim)", # origin_guild_name
-                                bot_owner_id, # initiating_moderator_id
-                                datetime.now(timezone.utc).isoformat(), # timestamp
-                                "N/A" # bio_at_import
-                            )
-
-                        except json.JSONDecodeError:
-                            logger.warning(f"BACKGROUND TASK: Skipping invalid JSON line in '{file_path}'.")
-
-                if not downloaded_files:
+                if batch:
+                    await flush_batch()
+                current_db_count = await data_manager.db_get_ban_count()
+                if not downloaded_files and not total_profiles_scanned:
                     summary_description = (
                         f"All {failed_files} ban-list downloads failed. "
                         "Existing bans retained; next attempt in 24 hours."
                     )
                     return
-
-                # Step 3: Bulk Import to DB
-                # Get current count before import
-                existing_ban_count = await data_manager.db_get_ban_count()
-
-                # Perform the bulk insert. The DB handles deduplication via INSERT OR IGNORE.
-                # We convert the dict values to a list of tuples.
-                new_users_added_count = await data_manager.db_bulk_import_bans(list(unique_import_users.values()))
-                
-                # Get new total count
-                current_db_count = await data_manager.db_get_ban_count()
-
                 summary_description = (
                     f"**Profiles Scanned:** `{total_profiles_scanned}`\n"
                     f"**Bots Skipped:** `{bot_profiles_skipped}`\n"
+                    f"**Invalid Rows Skipped:** `{invalid_rows}`\n"
                     f"**Pre-Sync Count:** `{existing_ban_count}`\n"
                     f"**New Users Added:** `{new_users_added_count}`"
                 )
 
                 summary_title = "External Ban List Sync Report"
                 summary_color = discord.Color.green()
-                if failed_files:
+                if failed_files or invalid_rows:
                     summary_title = "External Ban List Sync Partial"
                     summary_color = discord.Color.orange()
                     summary_description += (
                         f"\n**Files Downloaded:** `{downloaded_files}/{len(jsonl_files)}`"
                         f"\n**Failed Downloads:** `{failed_files}`"
-                        "\nExisting bans retained; failed downloads will be retried in 24 hours."
+                        "\nExisting bans retained; source files will be checked again in 24 hours."
                     )
 
                 if new_users_added_count > 0:
@@ -196,7 +182,8 @@ class BackgroundTasks(commands.Cog):
             logger.error(f"BACKGROUND TASK: An unexpected error occurred during sync: {e}", exc_info=True)
             summary_title = "Sync Failed: Unexpected Error"
             summary_description = (
-                f"Sync interrupted ({type(e).__name__}). Existing bans retained; next attempt in 24 hours."
+                f"Sync interrupted ({type(e).__name__}). "
+                f"New users already added: {new_users_added_count}. Existing bans retained; next attempt in 24 hours."
             )
             summary_color = discord.Color.red()
         
@@ -211,7 +198,7 @@ class BackgroundTasks(commands.Cog):
                         color=summary_color,
                         timestamp=datetime.now(timezone.utc)
                     )
-                    if new_users_added_count > 0:
+                    if new_users_added_count > 0 and current_db_count is not None:
                         embed.add_field(name="New Total Bans", value=f"`{current_db_count}`")
                     await log_channel.send(embed=embed)
             except Exception:

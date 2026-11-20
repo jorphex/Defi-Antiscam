@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING
 
 import data_manager
 import screening_handler
-from ui.views import ConfirmScanView, RegexTestModal, OnboardView, ConfirmGlobalBanView, AlreadyBannedView, ConfirmGlobalUnbanView, LookupPaginatorView, TestCurrentRegexModal, ConfirmMassBanView, ConfirmMassKickView, ConfirmRegexEditView
+from ui.views import ConfirmScanView, RegexTestModal, OnboardView, ConfirmGlobalBanView, AlreadyBannedView, ConfirmGlobalUnbanView, LookupPaginatorView, KeywordPaginatorView, TestCurrentRegexModal, ConfirmMassBanView, ConfirmMassKickView, ConfirmRegexEditView
 from utils.checks import has_mod_role, federated_ban_block_reason
 from utils.command_helpers import (
     format_keyword_list, add_keyword_to_list, add_regex_to_list,
@@ -114,13 +114,9 @@ class ModCommands(commands.Cog):
         global_rules = keywords_data.get("global_keywords", {})
         global_output = format_keyword_list(global_rules, "🌍 Global Keywords (Applied to all Servers)")
 
-        embed = discord.Embed(
-            title=f"Screening Keywords for {interaction.guild.name}",
-            description=local_output + global_output,
-            color=discord.Color.blue(),
-            timestamp=datetime.now(timezone.utc)
-        )
-        await interaction.followup.send(embed=embed)
+        view = KeywordPaginatorView(interaction.user, f"Screening Keywords for {interaction.guild.name}", local_output + global_output)
+        await interaction.followup.send(embed=await view.create_embed(), view=view,
+                                        allowed_mentions=discord.AllowedMentions.none())
 
     @app_commands.command(name="add-name-keyword-substring", description="Aggressive name keyword (catches variations: 'admin' in 'daoadmin' 'admin123').")
     @has_mod_role()
@@ -707,19 +703,12 @@ class ModCommands(commands.Cog):
             return
 
         query = query.strip()
-        results = await data_manager.db_search_bans(query)
-
-        if not results:
-            await interaction.followup.send(f"No records found matching your query: `{query}`", ephemeral=True)
+        view = LookupPaginatorView(author=interaction.user, query=query)
+        initial_embed = await view.create_embed()
+        if not view.results:
+            await interaction.followup.send(f"No records found matching your query: `{query[:200]}`", ephemeral=True)
             return
-
-        mentioned_users = [discord.Object(id=int(user_id)) for user_id, _ in results]
-        allowed = discord.AllowedMentions(users=mentioned_users)
-
-        view = LookupPaginatorView(author=interaction.user, query=query, results=results)
-        initial_embed = view.create_embed()
-        
-        await interaction.followup.send(embed=initial_embed, view=view, allowed_mentions=allowed)
+        await interaction.followup.send(embed=initial_embed, view=view, allowed_mentions=discord.AllowedMentions.none())
 
 async def setup(bot: 'AntiScamBot'):
     """The setup function for the cog."""

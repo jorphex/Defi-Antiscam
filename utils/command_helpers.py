@@ -2,13 +2,10 @@
 
 import discord
 import re
-from typing import TYPE_CHECKING
+import copy
 
 import data_manager
 from config import logger
-
-if TYPE_CHECKING:
-    from antiscam import AntiScamBot
 
 # --- COMMAND HELPERS ---
 async def add_global_keyword_to_list(interaction: discord.Interaction, keyword: str, primary_key: str, secondary_key: str = None):
@@ -17,7 +14,7 @@ async def add_global_keyword_to_list(interaction: discord.Interaction, keyword: 
         await interaction.followup.send("❌ Keyword cannot be empty.")
         return
 
-    keywords_data = await data_manager.load_keywords(refresh=True)
+    keywords_data = copy.deepcopy(await data_manager.load_keywords(refresh=True))
     if keywords_data is None:
         await interaction.followup.send("❌ Could not load the keywords file. Please check the bot's logs.")
         return
@@ -47,7 +44,7 @@ async def remove_global_keyword_from_list(interaction: discord.Interaction, keyw
         await interaction.followup.send("❌ Keyword cannot be empty.")
         return
 
-    keywords_data = await data_manager.load_keywords(refresh=True)
+    keywords_data = copy.deepcopy(await data_manager.load_keywords(refresh=True))
     global_keywords = keywords_data.get("global_keywords", {})
     
     target_list = None
@@ -100,7 +97,7 @@ async def add_keyword_to_list(interaction: discord.Interaction, keyword: str, pr
         await interaction.followup.send("❌ Keyword cannot be empty.")
         return
 
-    keywords_data = await data_manager.load_keywords(refresh=True)
+    keywords_data = copy.deepcopy(await data_manager.load_keywords(refresh=True))
     guild_id_str = str(interaction.guild.id)
 
     server_keywords_parent = keywords_data.setdefault("per_server_keywords", {})
@@ -121,7 +118,7 @@ async def add_keyword_to_list(interaction: discord.Interaction, keyword: str, pr
         return
 
     target_list.append(keyword)
-    await data_manager.save_keywords(keywords_data)
+    await data_manager.save_keywords(keywords_data, guild_id=guild_id_str)
 
     logger.info(f"Moderator {interaction.user.name} in {interaction.guild.name} added keyword '{keyword}'.")
     await interaction.followup.send(f"✅ Keyword '{keyword}' has been added to this server's local list.")
@@ -134,7 +131,7 @@ async def add_regex_to_list(interaction: discord.Interaction, pattern: str, is_g
         await interaction.followup.send(f"❌ **Invalid Regex:** That pattern is not valid.\n`{e}`\nPlease test your pattern with `/test-regex` first.")
         return
 
-    keywords_data = await data_manager.load_keywords(refresh=True)
+    keywords_data = copy.deepcopy(await data_manager.load_keywords(refresh=True))
     target_list = None
     list_name = ""
 
@@ -156,7 +153,7 @@ async def add_regex_to_list(interaction: discord.Interaction, pattern: str, is_g
         return
 
     target_list.append(pattern)
-    await data_manager.save_keywords(keywords_data)
+    await data_manager.save_keywords(keywords_data, guild_id=None if is_global else guild_id_str)
     logger.info(f"User {interaction.user.name} added {list_name} regex: '{pattern}'")
     await interaction.followup.send(f"✅ Regex pattern has been successfully added to the **{list_name}** list.")
 
@@ -166,7 +163,7 @@ async def remove_keyword_from_list(interaction: discord.Interaction, keyword: st
         await interaction.followup.send("❌ Keyword cannot be empty.")
         return
 
-    keywords_data = await data_manager.load_keywords(refresh=True)
+    keywords_data = copy.deepcopy(await data_manager.load_keywords(refresh=True))
     guild_id_str = str(interaction.guild.id)
     
     server_keywords = keywords_data.get("per_server_keywords", {}).get(guild_id_str, {})
@@ -179,7 +176,7 @@ async def remove_keyword_from_list(interaction: discord.Interaction, keyword: st
 
     if keyword in target_list:
         target_list.remove(keyword)
-        await data_manager.save_keywords(keywords_data)
+        await data_manager.save_keywords(keywords_data, guild_id=guild_id_str)
         logger.info(f"Moderator {interaction.user.name} in {interaction.guild.name} removed keyword '{keyword}'.")
         await interaction.followup.send(f"✅ Keyword '{keyword}' has been removed from this server's local list.")
     else:
@@ -190,7 +187,7 @@ async def remove_regex_from_list_by_id(interaction: discord.Interaction, index: 
         await interaction.followup.send("❌ Index must be a positive number. Use `/list-keywords` to find the correct ID.")
         return
 
-    keywords_data = await data_manager.load_keywords(refresh=True)
+    keywords_data = copy.deepcopy(await data_manager.load_keywords(refresh=True))
     target_list = None
     list_name = ""
     
@@ -206,7 +203,7 @@ async def remove_regex_from_list_by_id(interaction: discord.Interaction, index: 
 
     if target_list and 0 <= real_index < len(target_list):
         removed_pattern = target_list.pop(real_index)
-        await data_manager.save_keywords(keywords_data)
+        await data_manager.save_keywords(keywords_data, guild_id=None if is_global else guild_id_str)
         logger.info(f"User {interaction.user.name} removed {list_name} regex by ID #{index}: '{removed_pattern}'")
         await interaction.followup.send(f"✅ Regex pattern **`{index}`** has been removed from the **{list_name}** list.\n> `{removed_pattern}`")
     else:
@@ -224,7 +221,7 @@ async def edit_regex_by_id(interaction: discord.Interaction, index: int, new_pat
         await interaction.followup.send(f"❌ **Invalid Regex:** That pattern is not valid.\n`{e}`\nPlease test your pattern with `/test-regex` first.")
         return
 
-    keywords_data = await data_manager.load_keywords(refresh=True)
+    keywords_data = copy.deepcopy(await data_manager.load_keywords(refresh=True))
     target_list = None
     list_name = ""
 
@@ -252,7 +249,7 @@ async def edit_regex_by_id(interaction: discord.Interaction, index: int, new_pat
         return
 
     target_list[real_index] = new_pattern
-    await data_manager.save_keywords(keywords_data)
+    await data_manager.save_keywords(keywords_data, guild_id=None if is_global else guild_id_str)
     logger.info(
         f"User {interaction.user.name} edited {list_name} regex by ID #{index}: "
         f"'{old_pattern}' -> '{new_pattern}'"
@@ -262,37 +259,3 @@ async def edit_regex_by_id(interaction: discord.Interaction, index: int, new_pat
         f"> **Old:** `{old_pattern}`\n"
         f"> **New:** `{new_pattern}`"
     )
-
-async def update_onboard_command_visibility(bot: 'AntiScamBot', guild: discord.Guild):
-    try:
-        onboard_command = bot.tree.get_command("onboard-server")
-        if not onboard_command:
-            logger.warning("Could not find the 'onboard-server' command to update its permissions.")
-            return
-
-        sync_status = await data_manager.load_sync_status()
-        
-        if guild.id in sync_status["synced_guild_ids"]:
-            owner_id = bot.config.get("bot_owner_id")
-            if not owner_id:
-                logger.warning(f"Cannot hide /onboard-server in {guild.name} because bot_owner_id is not set.")
-                return
-            permissions = {discord.Object(id=owner_id): True}
-            await bot.tree.edit_command_permissions(guild=guild, command=onboard_command, permissions=permissions)
-            logger.info(f"Hid '/onboard-server' for non-owners in synced guild {guild.name}.")
-        else:
-            mod_role_ids = bot.config.get("moderator_roles_per_guild", {}).get(str(guild.id), [])
-            owner_id = bot.config.get("bot_owner_id")
-            permissions = {}
-            for role_id in mod_role_ids:
-                permissions[discord.Object(id=role_id)] = True
-            if owner_id:
-                permissions[discord.Object(id=owner_id)] = True
-            
-            if not permissions:
-                logger.warning(f"No moderator roles configured for {guild.name}, /onboard-server will be hidden.")
-
-            await bot.tree.edit_command_permissions(guild=guild, command=onboard_command, permissions=permissions)
-            logger.info(f"Set visibility for '/onboard-server' for moderators in unsynced guild {guild.name}.")
-    except Exception as e:
-        logger.error(f"Failed to update visibility for /onboard-server in {guild.name}: {e}", exc_info=True)

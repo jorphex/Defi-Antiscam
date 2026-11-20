@@ -5,6 +5,7 @@ from discord import app_commands
 from discord.ext import commands
 from datetime import datetime, timezone, timedelta
 import os
+import copy
 import re
 from typing import TYPE_CHECKING
 
@@ -132,7 +133,7 @@ class OwnerCommands(commands.Cog):
         before_state = data_manager.get_cache_state()
 
         self.bot.config = data_manager.load_federation_config(refresh=True)
-        keywords_data = await data_manager.load_keywords(refresh=True)
+        keywords_data = copy.deepcopy(await data_manager.load_keywords(refresh=True))
         self.bot.scam_server_ids = data_manager.load_scam_servers()
         self.bot.system_prompt = data_manager.load_system_prompt()
 
@@ -153,7 +154,6 @@ class OwnerCommands(commands.Cog):
 
         federated_guild_ids = self.bot.config.get("federated_guild_ids", [])
         server_keywords = keywords_data.get("per_server_keywords", {})
-        updated = False
 
         for guild_id in federated_guild_ids:
             guild_id_str = str(guild_id)
@@ -163,10 +163,7 @@ class OwnerCommands(commands.Cog):
                     "username_keywords": {"substring": [], "smart": []},
                     "bio_and_message_keywords": {"simple_keywords": [], "regex_patterns": []}
                 }
-                updated = True
-    
-        if updated:
-            await data_manager.save_keywords(keywords_data)
+                await data_manager.save_keywords(keywords_data, guild_id=guild_id_str)
 
         await interaction.followup.send(
             f"✅ **Config, keywords, and threat lists reloaded successfully.**\n"

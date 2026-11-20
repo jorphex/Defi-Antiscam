@@ -109,8 +109,7 @@ class FederationTests(unittest.IsolatedAsyncioTestCase):
         bot = NS(config={"federated_guild_ids": [1, 2, 3, 4], "federation_notice_channels": {"1": 10}},
                  federation_semaphore=asyncio.Semaphore(2), get_guild=guilds.get, get_channel=lambda _: channel)
         with patch.object(dm, "db_add_ban", new_callable=AsyncMock), \
-             patch.object(dm, "load_fed_stats", new_callable=AsyncMock, return_value={}), \
-             patch.object(dm, "save_fed_stats", new_callable=AsyncMock) as save:
+             patch.object(dm, "update_fed_stats", new_callable=AsyncMock) as save:
             result = await process_federated_ban(bot, guilds[1], member(), member(5), "test",
                                                 {"name": "Reason", "value": "test"}, True)
         self.assertEqual(result.applied, {1})
@@ -118,7 +117,7 @@ class FederationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(set(result.failed), {3, 4})
         guilds[1].ban.assert_awaited_once()  # Alert failure did not retry enforcement.
         self.assertFalse(result.complete)
-        self.assertEqual(save.await_args.args[0]["1"]["bans_received_lifetime"], 1)
+        self.assertEqual(save.await_args.args, (1, {1}))
 
     async def test_whitelist_blocks_storage_and_propagation(self):
         bot = NS(config={"whitelisted_user_ids": [111]})
@@ -132,8 +131,7 @@ class FederationTests(unittest.IsolatedAsyncioTestCase):
         bot = NS(config={"federated_guild_ids": [1]}, federation_semaphore=asyncio.Semaphore(1),
                  get_guild=lambda _: guild)
         with patch.object(dm, "db_add_ban", new_callable=AsyncMock), \
-             patch.object(dm, "load_fed_stats", new_callable=AsyncMock, return_value={}), \
-             patch.object(dm, "save_fed_stats", new_callable=AsyncMock, side_effect=OSError("test disk failure")):
+             patch.object(dm, "update_fed_stats", new_callable=AsyncMock, side_effect=OSError("test disk failure")):
             result = await process_federated_ban(bot, guild, member(), member(5), "test", {}, True)
         self.assertEqual(result.applied, {1})
         self.assertIn("statistics could not be saved", result.summary())
@@ -457,8 +455,7 @@ class StorageTests(unittest.IsolatedAsyncioTestCase):
         event.guild.fetch_ban = AsyncMock(side_effect=http_error())
         event.client.federation_semaphore = asyncio.Semaphore(1)
         event.client.get_guild = lambda _: event.guild
-        with patch.object(dm, "load_fed_stats", new_callable=AsyncMock, return_value={}), \
-             patch.object(dm, "save_fed_stats", new_callable=AsyncMock):
+        with patch.object(dm, "update_fed_stats", new_callable=AsyncMock):
             await ScreeningView().ban_button.callback(event)
         self.assertEqual(await dm.db_get_ban(111), original)
         self.assertIn("Original scam evidence", event.guild.ban.await_args.kwargs["reason"])
@@ -502,8 +499,7 @@ class StorageTests(unittest.IsolatedAsyncioTestCase):
         async def remove(uid):
             removing.set()
             await original_remove(uid)
-        with patch.object(dm, "load_fed_stats", new_callable=AsyncMock, return_value={}), \
-             patch.object(dm, "save_fed_stats", new_callable=AsyncMock), \
+        with patch.object(dm, "update_fed_stats", new_callable=AsyncMock), \
              patch.object(dm, "db_remove_ban", side_effect=remove):
             onboarding = asyncio.create_task(run_onboarding(self.bot, self.guild, AsyncMock()))
             await asyncio.wait_for(started.wait(), 2)

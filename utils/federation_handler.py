@@ -114,21 +114,7 @@ async def process_federated_ban(bot: 'AntiScamBot', origin_guild: discord.Guild,
             getattr(result, status).add(guild_id)
 
     try:
-        # Read/modify/save only after network work, avoiding stale snapshots during propagation.
-        stats = await data_manager.load_fed_stats()
-        month = datetime.now(timezone.utc).strftime("%Y-%m")
-        origin_stats = stats.setdefault(str(origin_guild.id), {})
-        origin_stats["bans_initiated_lifetime"] = origin_stats.get("bans_initiated_lifetime", 0) + 1
-        monthly = origin_stats.setdefault("monthly_initiated", {})
-        monthly[month] = monthly.get(month, 0) + 1
-        global_stats = stats.setdefault("global", {})
-        global_stats["total_federated_actions_lifetime"] = global_stats.get("total_federated_actions_lifetime", 0) + 1
-        for guild_id in result.applied:
-            guild_stats = stats.setdefault(str(guild_id), {})
-            guild_stats["bans_received_lifetime"] = guild_stats.get("bans_received_lifetime", 0) + 1
-            monthly = guild_stats.setdefault("monthly_received", {})
-            monthly[month] = monthly.get(month, 0) + 1
-        await data_manager.save_fed_stats(stats)
+        await data_manager.update_fed_stats(origin_guild.id, result.applied)
     except Exception:
         # Enforcement has already happened. Preserve its result even if metrics cannot be saved.
         result.warning = "Ban outcomes are shown above; statistics could not be saved."
@@ -152,8 +138,7 @@ async def process_federated_unban(bot: 'AntiScamBot', origin_guild: discord.Guil
     """
     The single source of truth for processing, counting, and propagating a federated unban.
     """
-    stats = await data_manager.load_fed_stats()
-    current_month_key = datetime.now(timezone.utc).strftime("%Y-%m")
+    received_ids = set()
 
     # Check if they exist first (to maintain the logic of "don't unban if not on list")
     existing_ban = await data_manager.db_get_ban(user_to_unban.id)
@@ -164,16 +149,6 @@ async def process_federated_unban(bot: 'AntiScamBot', origin_guild: discord.Guil
     else:
         logger.warning(f"Tried to process global unban for {user_to_unban.name}, but they were not on the master list.")
         return
-
-    # Update stats for the origin server and global count
-    origin_guild_id_str = str(origin_guild.id)
-    guild_stats = stats.setdefault(origin_guild_id_str, {})
-    guild_stats["unbans_initiated_lifetime"] = guild_stats.get("unbans_initiated_lifetime", 0) + 1
-    monthly_unbanned = guild_stats.setdefault("monthly_unbanned", {})
-    monthly_unbanned[current_month_key] = monthly_unbanned.get(current_month_key, 0) + 1
-    
-    global_stats = stats.setdefault("global", {})
-    global_stats["total_federated_actions_lifetime"] = global_stats.get("total_federated_actions_lifetime", 0) + 1
 
     if not is_proactive_command:
         origin_mod_channel_id = bot.config.get("federation_notice_channels", {}).get(str(origin_guild.id))
@@ -205,10 +180,7 @@ async def process_federated_unban(bot: 'AntiScamBot', origin_guild: discord.Guil
             await target_guild.unban(user_to_unban, reason=fed_reason[:512])
             logger.info(f"SUCCESS: Unbanned {user_to_unban.name} from {target_guild.name}.")
 
-            # Update stats for the receiving server
-            target_guild_id_str = str(target_guild.id)
-            target_stats = stats.setdefault(target_guild_id_str, {})
-            target_stats["bans_received_lifetime"] = max(0, target_stats.get("bans_received_lifetime", 0) - 1)
+            received_ids.add(target_guild.id)
 
             # Send alert to the target guild
             mod_channel_id = bot.config.get("federation_notice_channels", {}).get(str(target_guild.id))
@@ -232,4 +204,7 @@ async def process_federated_unban(bot: 'AntiScamBot', origin_guild: discord.Guil
         except Exception as e:
             logger.error(f"Error during federated unban propagation to {target_guild.name}: {e}", exc_info=True)
 
-    await data_manager.save_fed_stats(stats)
+    try:
+        await data_manager.update_fed_stats(origin_guild.id, received_ids, unban=True)
+    except Exception:
+        logger.exception("Unbans completed but federation statistics could not be saved")
