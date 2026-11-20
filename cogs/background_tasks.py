@@ -19,8 +19,8 @@ if TYPE_CHECKING:
 
 # --- Configuration for the GitHub Repo ---
 GITHUB_TOKEN = os.getenv("GITHUB_PAT")
-REPO_OWNER = "imimim-username"  # The owner of the repository
-REPO_NAME = "scraped_bios"      # The name of the repository
+REPO_OWNER = "imimim-alchemix"  # The owner of the repository
+REPO_NAME = "skmrs"            # The name of the repository
 USER_ID_TO_PING = 369605002613751818
 CHANNEL_ID_TO_SEND = 1416358313708486748
 GITHUB_REQUEST_TIMEOUT = aiohttp.ClientTimeout(total=30)
