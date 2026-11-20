@@ -2,6 +2,7 @@
 chat_id: null                         # Negative Telegram group/supergroup ID.
 name: Flex
 enabled: false                       # Set true after filling chat_id.
+record_events: false                 # Optional local JSONL for all delivered screening events.
 use_global_keywords: true            # Add data/global.yaml's global_keywords.
 whitelisted_user_ids: []              # Trusted non-admin Telegram user IDs.
 

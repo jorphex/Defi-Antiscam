@@ -10,6 +10,7 @@ services:
       TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:?Define TELEGRAM_BOT_TOKEN in .env}
     volumes:
       - ./data/telegram:/app/data/telegram:ro
+      - ./data/telegram/records:/app/data/telegram/records
       - ./data/global.yaml:/app/data/global.yaml:ro
     read_only: true
     tmpfs:

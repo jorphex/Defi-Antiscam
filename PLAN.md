@@ -1,25 +1,26 @@
-# Clean up and commit pending changes
+# Clean up and commit Telegram event recording
 
-Goal: record the already deployed Discord fixes, GitHub source switch, shared text filters, and Telegram observation pilot as four focused commits.
+Goal: commit the deployed Telegram JSONL recorder with its configuration, isolated storage mount, documentation and integration coverage.
 
 Acceptance:
-- Keep runtime behavior, server/group configs, credentials, and running containers unchanged.
-- Clean up only the pending changes and their documentation; preserve all authorized work.
-- Existing regressions, both isolated integration runners, Ruff, and diff checks pass; integration runs produce JSON artifacts.
-- Split shared files through the Git index so each commit has a coherent scope; finish with a clean worktree and no push.
+- Preserve runtime behavior, collected records, group configs and running containers.
+- Keep credentials, runtime data and audit artifacts out of Git.
+- Verify source hashes against the passing integration artifact; run the configured Ruff workflow and diff checks.
+- Commit one coherent change and leave a clean worktree; no push or redeployment.
 
 Steps:
-- [x] Inspect the worktree, dependencies, deployment state, and commit boundaries.
-- [x] Clean up pending code/docs without changing detection or moderation behavior.
-- [x] Run verification and review the staged content.
-- [x] Commit Discord fixes, GitHub source switch, shared filters, and Telegram pilot; verify the final tree.
+- [x] Review the pending recorder, worker, configuration, deployment and integration changes.
+- [x] Clean up documentation and verify the exact source/staged scope.
+- [x] Commit and confirm a clean worktree with both services unchanged.
 
-Constraints: Telegram noise/measurement changes and Discord health-check expansion remain deferred. No new unit tests, features, runtime changes, restarts, or external messages. Native update_plan is unavailable in this session; PLAN.md does not update Dock.
+Native update_plan is unavailable in this session; PLAN.md does not update Dock.
 
-Deployment context: Discord loaded these changes on November 19 and successfully imported from imimim-alchemix/skmrs. Telegram has run the observation pilot since November 7. Runtime configs and audit artifacts are excluded from Git.
+Feature: per-group opt-in recording retains identity, available bio, complete text/caption, URLs, entities/rich payloads, edit versions, full rule reasons, skipped/error outcomes and processing timing. Records are private UTF-8 JSONL with roughly 50 MB rotation. Serialization/storage failures do not interrupt screening; no extra exemption lookups or private-chat capture.
 
-Cleanup: removed trailing whitespace in the new shared helper and a leftover blank block in the modified command; updated the README lint command and clarified access-check output. Shared filter function ASTs match their original Discord definitions. No runtime behavior changed.
+Prior verification: isolated PTB/HTTP integration passed with 91 records, all four verdicts, edit versions, Unicode/hidden URLs, delivery/screening/storage failures, private modes, rotation and reopening. Evidence: `/tmp/antiscam-telegram-recording/image-result.json` and `runtime.json`.
 
-Verification: 37 regressions, Discord SQLite/YAML/HTTP/UI integration, and the isolated real-PTB/HTTP Telegram integration passed; Ruff safe-fix and non-mutating checks plus diff checks passed. Repeatable JSON artifacts are in `/tmp/antiscam-commit-cleanup-20261120/`.
+Deployment: Yearn recording has been enabled since November 20, 11:26 UTC. Telegram-only deployment preserved filters, alert routing and Discord. False-positive/filter changes and Discord health-check expansion remain deferred.
 
-Outcome: recorded four focused local commits, with associated verification/docs. The GitHub switch is isolated from streaming-import changes, and the shared filter extraction precedes the Telegram worker. Verified source hashes still match both integration artifacts; runtime data/secrets are excluded. Worktree was clean after the four commits; this completion note is included in the final commit. No push or container restart.
+Cleanup: wrapped the recording documentation and replaced stale implementation-task notes with this commit checklist. Runtime source and integration scenarios remain byte-identical to the passing image artifact. Full Ruff safe-fix/non-mutating checks, diff checks and Compose validation pass. No collection interruption or runtime data changes.
+
+Outcome: one focused local commit records the deployed JSONL feature, integration coverage, template, container mount and documentation. Verified a clean worktree and unchanged Discord/Telegram start times; collected data remains untouched. No push.

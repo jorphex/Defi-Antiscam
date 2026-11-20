@@ -69,6 +69,7 @@ class GroupConfig(ConfigModel):
     chat_id: Annotated[int, Field(lt=0)] | None = None
     name: str
     enabled: bool = False
+    record_events: bool = False
     use_global_keywords: bool = True
     whitelisted_user_ids: list[Annotated[int, Field(gt=0)]] = Field(default_factory=list)
     screening: Screening = Field(default_factory=Screening)

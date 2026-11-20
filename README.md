@@ -75,7 +75,7 @@ Run offline regressions after installing `requirements.txt`:
 
 ```bash
 python -B -m unittest discover -s tests -v
-ruff check antiscam.py config.py data_manager.py llm_handler.py screening_handler.py telegram_worker.py telegram_config.py cogs ui utils tests
+ruff check antiscam.py config.py data_manager.py llm_handler.py screening_handler.py telegram_worker.py telegram_config.py telegram_recording.py cogs ui utils tests
 ```
 
 Tests mock Discord/Gemini and use temporary databases; no bot login is needed.
@@ -94,6 +94,36 @@ The separate Telegram worker observes configured groups. It has no Telegram comm
 buttons, AI verdicts, moderation actions or federation. It does not read or modify the
 Discord ban database. Detections are written to local logs; Telegram alerts are sent
 only if an explicit alert destination is configured.
+
+Set `record_events: true` in a group config to record every handled message, edit,
+join/join request and screening skip for that enabled group. Recording defaults to
+false. UTF-8 JSONL is appended to `data/telegram/records/events.jsonl`; each line is
+one event with schema version 1. The current file and four backups rotate at about
+10 MB each (roughly 50 MB total). Older records are replaced as the limit is reached.
+The records directory/files are private to the worker's OS user and excluded from Git.
+
+Records include:
+
+- Display name, first/last names, username, user/channel and group IDs.
+- Available bio and its availability status; unavailable, hidden, disabled or
+  unrequested bios remain null. Recording does not make extra profile API calls.
+- Complete message text/caption, entities, message permalink, and visible/hidden
+  message, caption, bio and button URLs. Delivered native rich-message payloads
+  are retained for inspection; their contents still do not enter keyword screening.
+- Update/message IDs, original/edit dates, handler-start and recording timestamps,
+  and processing milliseconds (screening and alert delivery, excluding disk write).
+- Rule verdict, full matching reasons and screened fields, admin status, skip/error
+  reason and alert-delivery outcome. Verdicts are `flagged`, `no_match`, `skipped`
+  or `error`; `no_match` means no rule fired, not a safety or AI verdict. No
+  moderation action is performed.
+
+Edits append new versions with the same chat/message IDs; earlier versions are kept
+until rotation. Bio-only flags still retain the whole accompanying message. Admin,
+trusted-user, bot and disabled-screening skips are recorded without extra lookups.
+Duplicate join deliveries are marked as skipped. Private chats and disabled or
+unconfigured groups are not recorded. Media files are not downloaded. Recording
+starts prospectively; there is no history backfill or ground-truth labeling.
+Storage/serialization failures are logged without payloads and do not stop screening.
 
 Install its separate dependencies with `pip install -r requirements-telegram.txt`, or
 build the isolated image with `docker build -f Dockerfile.telegram -t antiscam-telegram .`.
@@ -189,7 +219,8 @@ python -B telegram_worker.py
 
 For a persistent isolated deployment, Compose reads only `TELEGRAM_BOT_TOKEN` from
 `.env` into the Telegram service. It mounts the Telegram configs and shared global
-rules read-only and rotates local logs at 10 MB across three files:
+rules read-only, with a separate writable mount for `data/telegram/records`.
+Diagnostic Docker logs rotate at 10 MB across three files; JSONL uses its own rotation:
 
 ```bash
 docker compose -f compose.telegram.yaml run --rm antiscam-telegram python -B telegram_worker.py --check

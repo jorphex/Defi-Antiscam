@@ -116,6 +116,7 @@ async def verify():
         groups.mkdir()
         config = {
             "chat_id": CHAT, "name": "Flex", "enabled": True, "use_global_keywords": True,
+            "record_events": True,
             "whitelisted_user_ids": [12],
             "screening": {"bio_cache_seconds": 300},
             "keywords": {"bio_and_message_keywords": {
@@ -134,7 +135,7 @@ async def verify():
         with global_path.open("w") as stream:
             yaml.dump({"global_keywords": {"username_keywords": {"substring": ["impersonator"]}}}, stream)
         app = build_application("123:TEST", config_dir=groups, global_config=global_path,
-                                base_url=f"http://127.0.0.1:{server.server_port}/bot")
+                                base_url=f"http://127.0.0.1:{server.server_port}/bot", record_dir=root / "records")
         errors = []
 
         async def capture_error(update, context):
@@ -178,6 +179,7 @@ async def verify():
             assert recorder.private_chats == [43]
             assert not calls[1:], "Private onboarding must not send replies or fetch profiles"
             original_config = deepcopy(config)
+            recording_config = deepcopy(config)
             config.update({"use_global_keywords": False, "keywords": {},
                            "screening": {"names": False, "bios": False, "custom_emoji_threshold": 10}})
             save()
@@ -427,6 +429,154 @@ async def verify():
             save()
             assert not await feed(uid=29, text="dm me")
             assert await feed(uid=29, text="dm me", event="edited_message")
+            # Audit actual routed events in persistent JSONL, including passes and skips.
+            from telegram_recording import JsonlRecorder
+            record_path = root / "records" / "events.jsonl"
+
+            def records():
+                return [json.loads(line) for line in record_path.read_text().splitlines()]
+
+            assert any(row.get("skip_reason") == "duplicate_join" for row in records())
+            config = deepcopy(recording_config)
+            config["screening"]["bio_cache_seconds"] = 0
+            save()
+            state["bio"] = None
+            await feed(uid=61, text="ordinary question\n🧑🏽‍🎤")
+            row = records()[-1]
+            assert row["verdict"] == "no_match" and row["verdict_source"] == "rules"
+            assert row["message"] == "ordinary question\n🧑🏽‍🎤" and row["bio_status"] == "empty_or_hidden"
+            assert row["bio"] is None and row["processing_ms"] >= 0
+            assert row["update_id"] and row["observed_at"] and row["recorded_at"]
+            state["bio"] = "https://profile.example/bio"
+            await feed(uid=62, text="legitimate question", **{"from": {
+                "id": 62, "first_name": "Alice", "last_name": "Example", "username": "alice_example", "is_bot": False}})
+            row = records()[-1]
+            assert row["verdict"] == "flagged" and "bio" in row["matches"]
+            assert row["message"] == "legitimate question" and row["username"] == "alice_example"
+            assert row["name"] == "Alice Example" and row["last_name"] == "Example"
+            assert row["bio"] == state["bio"] and row["urls"]["bio"] == [state["bio"]]
+            assert row["message_link"].startswith("https://t.me/c/")
+            state["bio"] = None
+            target = "https://outside.example/path"
+            await feed(uid=63, text="😀 " + target, entities=[{
+                "type": "url", "offset": 3, "length": len(target)}])
+            assert records()[-1]["urls"]["message"] == [target]
+            await feed(uid=63, text=None, caption="😀 Link", caption_entities=[{
+                "type": "text_link", "offset": 3, "length": 4, "url": target}])
+            row = records()[-1]
+            assert row["caption"] == "😀 Link" and row["urls"]["caption"] == [target]
+            assert row["caption_entities"][0]["url"] == target
+            await feed(uid=63, text="original", message_id=444222)
+            await feed(uid=63, text="dm me", event="edited_message", message_id=444222, edit_date=NOW + 999)
+            versions = [r for r in records() if r["message_id"] == 444222]
+            assert [r["event"] for r in versions] == ["message", "edit"]
+            assert [r["verdict"] for r in versions] == ["no_match", "flagged"]
+            assert versions[-1]["edit_date"] and versions[0]["update_id"] != versions[-1]["update_id"]
+            rich = {"blocks": [{"type": "paragraph", "text": "raw rich text"}]}
+            await feed(uid=63, text=None, rich_message=rich)
+            assert records()[-1]["rich_message"] == rich
+            before_calls = len(calls)
+            for uid, reason in ((11, "admin"), (12, "trusted_user"), (88, "bot")):
+                options = {"from": user(88, bot=True)} if uid == 88 else {}
+                await feed(uid=uid, text="dm me", **options)
+                assert records()[-1]["skip_reason"] == reason and records()[-1]["verdict"] == "skipped"
+            await feed(text="dm me", sender_chat={"id": CHAT, "type": "supergroup", "title": "Flex"})
+            assert records()[-1]["skip_reason"] == "anonymous_admin"
+            assert len(calls) == before_calls, "Recording exemptions must not add RPCs"
+            config["screening"]["edits"] = False
+            save()
+            await feed(text="dm me", event="edited_message")
+            assert records()[-1]["skip_reason"] == "edits_disabled"
+            before_rows = len(records())
+            await feed(chat=-100999)
+            await feed(uid=43, chat=43, chat_type="private", text="private-not-recorded")
+            config["enabled"] = False
+            save()
+            await feed(text="dm me")
+            assert len(records()) == before_rows
+            config["enabled"] = True
+            save()
+            await feed(text="123:TEST")
+            assert "123:TEST" not in record_path.read_text(), "Recording must redact bot tokens"
+            state["profile_error"] = True
+            await feed(uid=64, text="dm me")
+            assert records()[-1]["bio_status"] == "unavailable" and records()[-1]["bio"] is None
+            state["profile_error"] = False
+            config["alerts"] = {"chat_id": -100777}
+            save()
+            state["alert_error"] = True
+            await feed(text="dm me")
+            assert records()[-1]["alert_delivery"] == "failed" and records()[-1]["verdict"] == "flagged"
+            state["alert_error"] = False
+            await feed(text="dm me")
+            assert records()[-1]["alert_delivery"] == "sent"
+            config["alerts"] = {"chat_id": None}
+            save()
+            engine = app.bot_data["screening"]
+            original_screen = engine._screen
+
+            async def broken_screen(*args, **kwargs):
+                raise RuntimeError("123:TEST must not leak")
+
+            engine._screen = broken_screen
+            try:
+                try:
+                    await feed(text="keep evidence on error")
+                except RuntimeError:
+                    pass
+                else:
+                    raise AssertionError("Injected screening failure did not propagate")
+            finally:
+                engine._screen = original_screen
+            assert records()[-1]["verdict"] == "error" and records()[-1]["error"] == "RuntimeError"
+            assert records()[-1]["message"] == "keep evidence on error"
+            before_rows = len(records())
+            config["record_events"] = False
+            save()
+            await feed(text="ordinary")
+            assert len(records()) == before_rows
+            config["record_events"] = True
+            save()
+            # Serialization/metadata failures must also leave screening operational.
+            import telegram_worker as worker
+            original_builder = worker.event_record
+
+            def broken_record(*args, **kwargs):
+                raise ValueError("123:TEST must not leak")
+
+            worker.event_record = broken_record
+            try:
+                assert await feed(text="dm me")
+            finally:
+                worker.event_record = original_builder
+            original_recorder = engine.recorder
+            blocked = root / "blocked-records"
+            blocked.write_text("not a directory")
+            engine.recorder = JsonlRecorder(blocked, token="123:TEST")
+            try:
+                assert await feed(text="dm me"), "Storage failures must not interrupt detections"
+            finally:
+                engine.recorder.close()
+                engine.recorder = original_recorder
+            # Exercise rotation and reopening through real routed updates.
+            rotating = root / "rotating-records"
+            engine.recorder = JsonlRecorder(rotating, token="123:TEST", max_bytes=2500, backup_count=2)
+            for index in range(8):
+                await feed(text="ordinary " + str(index) + "x" * 500)
+            engine.recorder.close()
+            files = list(rotating.glob("events.jsonl*"))
+            assert len(files) == 3
+            assert all(p.stat().st_mode & 0o077 == 0 for p in files)
+            assert all(json.loads(line) for p in files for line in p.read_text().splitlines())
+            engine.recorder = JsonlRecorder(rotating, token="123:TEST", max_bytes=2500, backup_count=2)
+            await feed(text="after reopening")
+            engine.recorder.close()
+            assert json.loads((rotating / "events.jsonl").read_text().splitlines()[-1])["message"] == "after reopening"
+            engine.recorder = original_recorder
+            recording_evidence = {"records": len(records()), "rotation_files": len(files),
+                                  "verdicts": sorted({row["verdict"] for row in records()}),
+                                  "versions_preserved": len(versions), "storage_failure_continues": True}
+
             # Exercise actual CLI/poller startup on an authentication failure. PTB's
             # exception contains the fake token; the emitted traceback must redact it.
             state["invalid_token"] = True
@@ -459,7 +609,7 @@ worker.main()
             assert "123:TEST" not in child.stdout + child.stderr
             allowed = {"getMe", "getChat", "getChatAdministrators", "sendMessage"}
             assert {method for method, _ in calls} <= allowed
-            return {"status": "passed", "observations": len(recorder.reports), "api_calls": len(calls),
+            return {"status": "passed", "recording": recording_evidence, "observations": len(recorder.reports), "api_calls": len(calls),
                     "methods": sorted({method for method, _ in calls}),
                     "checks": ["real PTB routing", "group/config/field switches", "admin/trusted/bot exemptions",
                                "text/edit/caption/name/hidden URL", "trusted URLs and lookalikes",
@@ -472,9 +622,12 @@ worker.main()
                                "public/private/topic/basic-group/join links and media/context labels",
                                "rich-message metadata without type-based detection changes",
                                "custom-emoji saturation boundaries/captions/edits/exemptions/disable/private delivery",
+                               "JSONL passes/flags/skips/errors, full evidence, edit versions and URLs",
+                               "private/disabled-group exclusion, storage/serialization failures, rotation and reopen",
                                "startup authentication failure redacts credentials", "no enforcement"]}
         finally:
             await app.shutdown()
+            app.bot_data["screening"].recorder.close()
             log.removeHandler(recorder)
             server.shutdown()
             server.server_close()
@@ -488,7 +641,7 @@ if __name__ == "__main__":
     outcome = asyncio.run(verify())
     root = Path(__file__).resolve().parents[2]
     outcome["sources"] = {name: hashlib.sha256((root / name).read_bytes()).hexdigest()
-                          for name in ["telegram_worker.py", "telegram_config.py", "utils/text_filters.py",
+                          for name in ["telegram_worker.py", "telegram_config.py", "telegram_recording.py", "utils/text_filters.py",
                                        "tests/e2e/verify_telegram.py"]}
     args.artifact.parent.mkdir(parents=True, exist_ok=True)
     args.artifact.write_text(json.dumps(outcome, indent=2) + "\n")
