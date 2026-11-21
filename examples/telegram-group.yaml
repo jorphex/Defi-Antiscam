@@ -14,6 +14,7 @@ screening:
   bios: true                          # Join-request bio or getChat, when accessible.
   skip_admins: true                    # Discover owner/admins automatically.
   bio_cache_seconds: 300              # 0 disables caching; maximum 3600.
+  bio_alert_cooldown_seconds: 0       # 0 disables duplicate bio-only DM suppression.
   custom_emoji_threshold: 0           # 0 disables; Yearn pilot flags 10+ custom emoji.
 
 alerts:
@@ -30,3 +31,5 @@ keywords:
     simple_keywords: []
     regex_patterns: []
     whitelisted_domains_regex: []
+  # When set, bio_keywords.url_regex_patterns checks URLs separately from prose.
+  bio_keywords: null                 # Null inherits bio_and_message_keywords. {} disables local bio rules.

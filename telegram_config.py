@@ -38,9 +38,20 @@ class ContentRules(ConfigModel):
         return patterns
 
 
+class BioRules(ContentRules):
+    # An explicit list separates URL rules from bio prose rules.
+    url_regex_patterns: list[str] | None = None
+
+    @field_validator("url_regex_patterns")
+    @classmethod
+    def valid_url_regex(cls, patterns):
+        return cls.valid_regex(patterns) if patterns is not None else None
+
+
 class Keywords(ConfigModel):
     username_keywords: NameRules = Field(default_factory=NameRules)
     bio_and_message_keywords: ContentRules = Field(default_factory=ContentRules)
+    bio_keywords: BioRules | None = None
 
 
 class Screening(ConfigModel):
@@ -51,6 +62,7 @@ class Screening(ConfigModel):
     bios: bool = True
     skip_admins: bool = True
     bio_cache_seconds: Annotated[int, Field(ge=0, le=3600)] = 300
+    bio_alert_cooldown_seconds: Annotated[int, Field(ge=0, le=86400)] = 0
     custom_emoji_threshold: Annotated[int, Field(ge=0)] = 0
 
 
@@ -100,9 +112,9 @@ class ConfigStore:
         for path in [*paths, self.global_path]:
             try:
                 stat = path.stat()
-                signature.append((str(path), stat.st_mtime_ns, stat.st_size))
+                signature.append((str(path), stat.st_ino, stat.st_mtime_ns, stat.st_size))
             except OSError:
-                signature.append((str(path), None, None))
+                signature.append((str(path), None, None, None))
         if signature == self._signature:
             return
         yaml = YAML(typ="safe")

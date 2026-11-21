@@ -3,3 +3,4 @@ pydantic>=2,<3
 python-dotenv
 unidecode
 ruamel.yaml
+emoji==2.16.0

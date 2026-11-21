@@ -2,6 +2,6 @@ FROM python:3.11-slim
 WORKDIR /app
 COPY requirements-telegram.txt .
 RUN pip install --no-cache-dir -r requirements-telegram.txt
-COPY telegram_worker.py telegram_config.py telegram_recording.py ./
+COPY telegram_worker.py telegram_config.py telegram_recording.py telegram_content.py ./
 COPY utils/text_filters.py utils/text_filters.py
 CMD ["python", "-u", "-B", "telegram_worker.py"]

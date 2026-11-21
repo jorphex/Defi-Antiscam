@@ -75,7 +75,7 @@ Run offline regressions after installing `requirements.txt`:
 
 ```bash
 python -B -m unittest discover -s tests -v
-ruff check antiscam.py config.py data_manager.py llm_handler.py screening_handler.py telegram_worker.py telegram_config.py telegram_recording.py cogs ui utils tests
+ruff check antiscam.py config.py data_manager.py llm_handler.py screening_handler.py telegram_worker.py telegram_config.py telegram_recording.py telegram_content.py cogs ui utils tests
 ```
 
 Tests mock Discord/Gemini and use temporary databases; no bot login is needed.
@@ -109,13 +109,14 @@ Records include:
   unrequested bios remain null. Recording does not make extra profile API calls.
 - Complete message text/caption, entities, message permalink, and visible/hidden
   message, caption, bio and button URLs. Delivered native rich-message payloads
-  are retained for inspection; their contents still do not enter keyword screening.
+  are kept alongside extracted text and links.
 - Update/message IDs, original/edit dates, handler-start and recording timestamps,
   and processing milliseconds (screening and alert delivery, excluding disk write).
 - Rule verdict, full matching reasons and screened fields, admin status, skip/error
   reason and alert-delivery outcome. Verdicts are `flagged`, `no_match`, `skipped`
-  or `error`; `no_match` means no rule fired, not a safety or AI verdict. No
-  moderation action is performed.
+  or `error`. Screened fields list the content evaluated. For example, photos
+  without a caption or link have no message text to screen. An event with no
+  eligible content is recorded as `skipped`.
 
 Edits append new versions with the same chat/message IDs; earlier versions are kept
 until rotation. Bio-only flags still retain the whole accompanying message. Admin,
@@ -142,7 +143,17 @@ Rules use the same keyword schema as Discord. `use_global_keywords` adds the
 `global_keywords` from `data/global.yaml`; local keywords and trusted domains belong
 in the group file. Trusted URLs apply within their own ruleset, just as on Discord.
 Yearn starts with a copy of its Discord keyword/regex/trusted-domain rules plus shared
-global rules. The Flex template has empty local rules.
+global rules, with independent bio rules that replace generic URL checks with
+Telegram group and folder invites. Optional `keywords.bio_keywords` overrides
+`bio_and_message_keywords` for bios in that ruleset. Omit it to inherit the
+combined rules, or use `{}` for an empty override. Set `bio_keywords.url_regex_patterns`
+to split bio prose from URL checks. Yearn checks Telegram invites in bio URLs and
+uses its text rules on the surrounding prose.
+
+`screening.bio_alert_cooldown_seconds` defaults to zero. Yearn uses one hour.
+After successful delivery, the same bio-only match for that user, group and
+destination is logged and recorded with `alert_delivery: suppressed_duplicate_bio`.
+New bio evidence, name or message matches, and failed sends can still alert.
 
 The pilot runs alongside Rose without changing its filters or actions. Telegram may
 deliver a scam message to both bots before Rose deletes it, so an antiscam observation
@@ -168,19 +179,22 @@ they do not imply that audio, images, files or sticker artwork have been inspect
 Join-only reports and basic groups have no message permalink. Links still require
 the viewer to have access, and Rose may already have deleted the original post.
 
-PTB 22.8 supports Bot API 10.0. Newer rich messages are retained in `api_kwargs` and
-labelled `richmessage`, with `collage`/`slideshow` containers identified when present.
-Their rich text/URLs are not yet extracted into keyword screening; OCR, audio
-transcription and document-content scanning are also not implemented. Existing bot
-account exemptions remain in effect, including on guest-bot posts attributed to bots.
+Native rich messages supplied in `api_kwargs` use the same message rules. The worker
+extracts visible text, captions, link and button destinations, and custom emoji.
+The worker also checks URL, login and web-app buttons in regular inline keyboards.
+Alerts include a bounded excerpt around matches beyond the start of a long post.
+It joins inline formatting fragments, uses a bounded walk, and labels rich messages
+and collage/slideshow containers. Media file contents are outside this scan.
+
+During matching, Unicode joiners inside recognized emoji sequences are ignored.
+The worker preserves other invisible characters and records the original text.
 
 `screening.custom_emoji_threshold` enables an independent custom-emoji saturation
 flag. It defaults to `0` (disabled); Yearn's pilot uses `10`. Posts at or above the
 threshold generate an observation report even when no keyword matches. Counts use
-Telegram `custom_emoji` entity occurrences in text/captions, including repeated IDs;
-ordinary Unicode emoji do not count. Existing event switches and admin/trusted-user
-exemptions apply. Reports include the count/reason, original text, type labels and
-message link. Native rich-message emoji are outside this text/caption entity counter.
+Telegram `custom_emoji` occurrences in text/captions or native rich blocks, including
+repeated IDs. Ordinary Unicode emoji do not count. Reports include the count,
+original text, type labels and message link.
 
 The worker checks messages, captions, hidden link targets, edits, names, joins and
 available bios according to `screening` switches. Owner/admin exemptions are discovered
@@ -218,8 +232,9 @@ python -B telegram_worker.py
 ```
 
 For a persistent isolated deployment, Compose reads only `TELEGRAM_BOT_TOKEN` from
-`.env` into the Telegram service. It mounts the Telegram configs and shared global
-rules read-only, with a separate writable mount for `data/telegram/records`.
+`.env` into the Telegram service. It mounts `data/` read-only so the worker can
+see replacements of the shared global config. It mounts `data/telegram/records`
+separately for writes.
 Diagnostic Docker logs rotate at 10 MB across three files; JSONL uses its own rotation:
 
 ```bash

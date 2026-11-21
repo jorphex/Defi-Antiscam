@@ -8,7 +8,7 @@ from pathlib import Path
 
 from telegram import MessageEntity
 
-from utils.text_filters import URL_CANDIDATE
+from telegram_content import TELEGRAM_URL, URL_TRAILING, custom_emoji_count, inline_button_urls
 
 logger = logging.getLogger("antiscam.telegram")
 
@@ -60,11 +60,11 @@ class JsonlRecorder:
 
 
 def text_urls(text):
-    return list(dict.fromkeys(match.group(0).rstrip(".,!?;:)]}")
-                             for match in URL_CANDIDATE.finditer(text or "")))
+    return list(dict.fromkeys(match.group(0).rstrip(URL_TRAILING)
+                             for match in TELEGRAM_URL.finditer(text or "")))
 
 
-def event_record(chat, actor, group, event, *, message=None, update_id=None, observed_at=None):
+def event_record(chat, actor, group, event, rich, *, message=None, update_id=None, observed_at=None):
     def date(value):
         return value.isoformat() if value else None
 
@@ -79,7 +79,6 @@ def event_record(chat, actor, group, event, *, message=None, update_id=None, obs
         return list(dict.fromkeys(found))
 
     name = getattr(actor, "full_name", None) or getattr(actor, "title", None)
-    keyboard = getattr(getattr(message, "reply_markup", None), "inline_keyboard", ())
     return {
         "schema_version": 1, "platform": "telegram", "mode": "observe",
         "observed_at": observed_at, "update_id": update_id,
@@ -95,9 +94,10 @@ def event_record(chat, actor, group, event, *, message=None, update_id=None, obs
         "entities": [entity.to_dict() for entity in (message.entities or ())] if message else [],
         "caption_entities": [entity.to_dict() for entity in (message.caption_entities or ())] if message else [],
         "rich_message": message.api_kwargs.get("rich_message") if message else None,
-        "custom_emoji_count": sum(entity.type == MessageEntity.CUSTOM_EMOJI
-                                  for entity in (*(message.entities or ()), *(message.caption_entities or ()))) if message else 0,
+        "rich_text": rich.text or None,
+        "custom_emoji_count": custom_emoji_count(message, rich),
         "urls": {"message": urls(), "caption": urls(True), "bio": [],
-                 "buttons": list(dict.fromkeys(button.url for row in keyboard for button in row if button.url))},
+                 "rich_message": list(dict.fromkeys((*rich.urls, *text_urls(rich.text)))),
+                 "buttons": inline_button_urls(message)},
         "verdict_source": "rules", "action": "none",
     }

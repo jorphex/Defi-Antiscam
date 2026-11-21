@@ -577,6 +577,152 @@ async def verify():
                                   "verdicts": sorted({row["verdict"] for row in records()}),
                                   "versions_preserved": len(versions), "storage_failure_continues": True}
 
+            # Exercise distinct bio rules, delivery cooldown and native rich content.
+            from unittest.mock import patch
+
+            config = deepcopy(recording_config)
+            config["screening"].update(bio_cache_seconds=0, bio_alert_cooldown_seconds=3600,
+                                       custom_emoji_threshold=10)
+            config["alerts"] = {"chat_id": -100777}
+            config["keywords"]["bio_and_message_keywords"]["regex_patterns"].append(r"[\u200B-\u200D]")
+            config["keywords"]["bio_keywords"] = {
+                "simple_keywords": ["dm me"], "regex_patterns": [r"t\.me/(?:\+|addlist/)"]}
+            save()
+            state["bio"] = "Professional profile https://linkedin.example/person ❤️‍🩹"
+            assert not await feed(uid=71, text="Oohhh🧑🏽‍🎤")
+            assert records()[-1]["message"] == "Oohhh🧑🏽‍🎤"
+            assert await feed(uid=71, text="s\u200dtrange 🧑🏽‍🎤")
+            assert await feed(uid=71, text="https://outside.example")
+            state["bio"] = "https://t.me/+invite"
+            before = sum(method == "sendMessage" for method, _ in calls)
+            assert await feed(uid=72)
+            await feed(uid=72)
+            row = records()[-1]
+            assert row["verdict"] == "flagged" and row["alert_delivery"] == "suppressed_duplicate_bio"
+            assert sum(method == "sendMessage" for method, _ in calls) == before + 1
+            with patch("telegram_worker.monotonic", return_value=worker.monotonic() + 3601):
+                await feed(uid=72)
+                assert records()[-1]["alert_delivery"] == "sent"
+            state["bio"] = "Ordinary profile"
+            assert not await feed(uid=72)
+            state["bio"] = "https://t.me/+invite"
+            await feed(uid=72)
+            assert records()[-1]["alert_delivery"] == "sent"
+            await feed(uid=72, text="dm me")
+            assert records()[-1]["alert_delivery"] == "sent"
+            state["bio"] = "https://t.me/addlist/another"
+            await feed(uid=72)
+            assert records()[-1]["alert_delivery"] == "sent"
+            config["alerts"] = {"chat_id": -100888}
+            save()
+            await feed(uid=72)
+            assert records()[-1]["alert_delivery"] == "sent"
+            config["screening"]["bio_alert_cooldown_seconds"] = 0
+            save()
+            await feed(uid=72)
+            assert records()[-1]["alert_delivery"] == "sent"
+            config["screening"]["bio_alert_cooldown_seconds"] = 3600
+            save()
+            state["alert_error"] = True
+            await feed(uid=73)
+            assert records()[-1]["alert_delivery"] == "failed"
+            state["alert_error"] = False
+            await feed(uid=73)
+            assert records()[-1]["alert_delivery"] == "sent"
+            state["bio"] = None
+            rich = {"blocks": [{"type": "details", "summary": "Summary", "blocks": [
+                {"type": "list", "items": [{"blocks": [
+                    {"type": "paragraph", "text": ["d", {"type": "bold", "text": "m"}, " me"]}]}]},
+                {"type": "table", "cells": [[{"text": {"type": "url", "text": "read more",
+                                                       "url": "https://outside.example/nested"}}]]},
+                {"type": "photo", "photo": [{"file_id": "secret media identifier"}],
+                 "caption": {"text": "Image caption"}},
+                {"type": "buttons", "buttons": [{"text": "Sign in",
+                                                  "login_url": {"url": "https://outside.example/login"}}]},
+            ]}]}
+            report = (await feed(uid=74, text=None, rich_message=rich))[0]
+            assert "dm me" in report["matches"]["message"]
+            assert "secret media identifier" not in report["evidence"]["message"]
+            row = records()[-1]
+            assert {"https://outside.example/nested", "https://outside.example/login"} == set(row["urls"]["rich_message"])
+            assert "Image caption" in row["rich_text"] and row["rich_message"] == rich
+            rich_link = {"blocks": [{"type": "paragraph", "text": {
+                "type": "url", "text": "hello", "url": "https://outside.example"}}]}
+            assert await feed(uid=74, text=None, event="edited_message", rich_message=rich_link)
+            rich_link["blocks"][0]["text"]["url"] = "https://flex.example/official"
+            assert not await feed(uid=74, text=None, rich_message=rich_link)
+            rich_emoji = {"type": "custom_emoji", "custom_emoji_id": "42", "alternative_text": "😀"}
+            for count in (9, 10):
+                media = {"blocks": [{"type": "paragraph", "text": [rich_emoji] * count}]}
+                assert bool(await feed(uid=74, text=None, rich_message=media)) == (count == 10)
+                assert records()[-1]["custom_emoji_count"] == count
+            assert not await feed(uid=11, text=None, rich_message=rich)
+            assert not await feed(uid=74, text=None, rich_message={"blocks": [None, 42, {"type": "paragraph"}]})
+            oversized = {"type": "paragraph", "text": "dm me"}
+            for _ in range(55):
+                oversized = {"type": "details", "blocks": [oversized]}
+            bounded = {"blocks": [oversized, {"type": "paragraph", "text": "dm me"}]}
+            assert await feed(uid=74, text=None, rich_message=bounded)
+            assert records()[-1]["rich_text"] == "dm me"
+            config["keywords"]["bio_and_message_keywords"]["regex_patterns"].append(
+                r"(?i)\btg:(?://)?(?:join\?invite=|addlist\?slug=)[a-z0-9_-]+")
+            config["keywords"]["bio_keywords"] = {
+                "simple_keywords": ["dm me"], "regex_patterns": ["support"],
+                "url_regex_patterns": [r"^(?:https?://)?t\.me/(?:\+|addlist/)",
+                                       r"(?i)\btg:(?://)?(?:join\?invite=|addlist\?slug=)[a-z0-9_-]+"]}
+            save()
+            state["bio"] = "https://support.example/profile"
+            assert not await feed(uid=75)
+            assert records()[-1]["bio"] == state["bio"]
+            state["bio"] = "DM me for support https://support.example/profile"
+            assert "bio" in (await feed(uid=75))[0]["matches"]
+            state["bio"] = "https://example.org/?next=t.me/+fake"
+            assert not await feed(uid=75)
+            state["bio"] = "tg:join?invite=InviteHash"
+            assert "bio" in (await feed(uid=75))[0]["matches"]
+            state["bio"] = None
+            intro = {"type": "paragraph", "text": "Here is some background. " * 60}
+            for target in ("tg://join?invite=InviteHash", "tg:addlist?slug=FolderSlug",
+                           "https://outside.example/claim"):
+                link = {"type": "paragraph", "text": {"type": "url", "text": "Read more", "url": target}}
+                assert await feed(uid=76, text=None, rich_message={"blocks": [intro, link]})
+                assert target in [params for method, params in calls if method == "sendMessage"][-1]["text"]
+                assert target in records()[-1]["urls"]["rich_message"]
+            late_phrase = {"type": "paragraph", "text": "Please dm me about the offer"}
+            assert await feed(uid=76, text=None, rich_message={"blocks": [intro, late_phrase]})
+            assert "Please dm me about the offer" in [
+                params for method, params in calls if method == "sendMessage"][-1]["text"]
+            button_target = "https://outside.example/button"
+            for kind in ("url", "login_url", "web_app"):
+                link = button_target if kind == "url" else {"url": button_target}
+                keyboard = {"inline_keyboard": [[{"text": "Details", kind: link}]]}
+                assert "message" in (await feed(uid=76, text="Details", reply_markup=keyboard))[0]["matches"]
+                assert records()[-1]["urls"]["buttons"] == [button_target]
+            keyboard = {"inline_keyboard": [[{"text": "Details", "url": "https://flex.example/official"}]]}
+            assert not await feed(uid=76, text="Details", reply_markup=keyboard)
+            assert "message" in (await feed(
+                uid=76, text="dm me", sender_chat={"id": -1007654321, "type": "channel"},
+            ))[0]["matches"]
+            media = [{"file_id": "photo", "file_unique_id": "unique", "width": 10, "height": 10}]
+            assert not await feed(uid=76, text=None, photo=media)
+            row = records()[-1]
+            assert row["screened_fields"] == ["name"] and row["verdict"] == "no_match"
+            config["screening"].update(names=False, bios=False)
+            save()
+            assert not await feed(uid=76, text=None, photo=media)
+            row = records()[-1]
+            assert row["verdict"] == "skipped" and row["skip_reason"] == "no_screenable_content"
+            assert row["screened_fields"] == [] and "photo" in row["message_types"]
+            assert "message" in (await feed(uid=76, text=None, caption="dm me", photo=media))[0]["matches"]
+            assert records()[-1]["screened_fields"] == ["message"]
+            old_global = global_path.read_text()
+            updated_global = global_path.with_suffix(".new")
+            updated_global.write_text("global_keywords:\n  bio_and_message_keywords:\n    simple_keywords: ['updated global rule']\n")
+            updated_global.replace(global_path)
+            assert "updated global rule" in (await feed(uid=76, text="updated global rule"))[0]["matches"]["message"]
+            global_path.write_text(old_global)
+            recording_evidence["rich_and_bio_screening"] = "passed"
+
             # Exercise actual CLI/poller startup on an authentication failure. PTB's
             # exception contains the fake token; the emitted traceback must redact it.
             state["invalid_token"] = True
@@ -624,6 +770,8 @@ worker.main()
                                "custom-emoji saturation boundaries/captions/edits/exemptions/disable/private delivery",
                                "JSONL passes/flags/skips/errors, full evidence, edit versions and URLs",
                                "private/disabled-group exclusion, storage/serialization failures, rotation and reopen",
+                               "late match excerpts, Telegram deep links, and separate bio URL matching",
+                               "inline button URLs, media coverage labels, and atomic shared rule reload",
                                "startup authentication failure redacts credentials", "no enforcement"]}
         finally:
             await app.shutdown()
@@ -641,7 +789,7 @@ if __name__ == "__main__":
     outcome = asyncio.run(verify())
     root = Path(__file__).resolve().parents[2]
     outcome["sources"] = {name: hashlib.sha256((root / name).read_bytes()).hexdigest()
-                          for name in ["telegram_worker.py", "telegram_config.py", "telegram_recording.py", "utils/text_filters.py",
+                          for name in ["telegram_worker.py", "telegram_config.py", "telegram_recording.py", "telegram_content.py", "utils/text_filters.py",
                                        "tests/e2e/verify_telegram.py"]}
     args.artifact.parent.mkdir(parents=True, exist_ok=True)
     args.artifact.write_text(json.dumps(outcome, indent=2) + "\n")
