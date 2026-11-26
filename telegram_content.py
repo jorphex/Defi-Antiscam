@@ -12,6 +12,14 @@ TELEGRAM_URL = re.compile(URL_CANDIDATE.pattern + r"""|(?<![\w@.\-])tg:(?://)?[^
 URL_TRAILING = ".,!?;:)]}"
 
 
+def text_urls(text):
+    return list(dict.fromkeys(match[0].rstrip(URL_TRAILING) for match in TELEGRAM_URL.finditer(text or "")))
+
+
+def message_entities(message):
+    return (*message.entities, *message.caption_entities)
+
+
 def split_urls(text):
     """Separate URLs from prose by replacing each token with a space."""
     urls = []
@@ -27,7 +35,7 @@ def split_urls(text):
 
 def inline_button_urls(message):
     """Collect destinations from a standard inline keyboard."""
-    if not message or not message.reply_markup:
+    if message is None or message.reply_markup is None:
         return []
     urls = {}
     for row in message.reply_markup.inline_keyboard:
@@ -121,6 +129,5 @@ def custom_emoji_count(message, rich):
     """Count the richer representation when both forms are delivered."""
     if message is None:
         return 0
-    ordinary = sum(entity.type == MessageEntity.CUSTOM_EMOJI
-                   for entity in (*(message.entities or ()), *(message.caption_entities or ())))
+    ordinary = sum(entity.type == MessageEntity.CUSTOM_EMOJI for entity in message_entities(message))
     return max(ordinary, rich.custom_emoji_count)

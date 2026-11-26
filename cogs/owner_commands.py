@@ -5,22 +5,18 @@ from discord import app_commands
 from discord.ext import commands
 from datetime import datetime, timezone, timedelta
 import os
-import copy
-import re
 from typing import TYPE_CHECKING
 
 import config as app_config
 import data_manager
 from utils.checks import is_bot_owner
 from utils.command_helpers import (
-    add_global_keyword_to_list, remove_global_keyword_from_list,
-    add_regex_to_list, remove_regex_from_list_by_id
+    add_regex_to_list, change_keyword, remove_regex_from_list_by_id,
 )
 from config import logger
-from ui.views import AnnouncementModal, ConfirmRegexEditView
+from ui.views import AnnouncementModal, ConfirmRegexEditView, ConfirmRunView
 
 
-import asyncio
 from utils.helpers import get_delete_days_for_guild
 
 if TYPE_CHECKING:
@@ -132,38 +128,21 @@ class OwnerCommands(commands.Cog):
 
         before_state = data_manager.get_cache_state()
 
-        self.bot.config = data_manager.load_federation_config(refresh=True)
-        keywords_data = copy.deepcopy(await data_manager.load_keywords(refresh=True))
-        self.bot.scam_server_ids = data_manager.load_scam_servers()
-        self.bot.system_prompt = data_manager.load_system_prompt()
-
-        if keywords_data:
-            self.bot.suspicious_identity_tags = keywords_data.get("global_keywords", {}).get("suspicious_identity_tags", [])
-
-        if not self.bot.config or keywords_data is None:
+        config = data_manager.load_federation_config(refresh=True)
+        keywords = await data_manager.load_keywords(refresh=True)
+        if not config or keywords is None:
             await interaction.followup.send("❌ **Failed to reload.** Check logs for errors with config or keyword files.")
             return
 
+        self.bot.config = config
+        self.bot.scam_server_ids = data_manager.load_scam_servers()
+        self.bot.system_prompt = data_manager.load_system_prompt()
+        self.bot.suspicious_identity_tags = keywords.get("global_keywords", {}).get("suspicious_identity_tags", [])
+
         after_state = data_manager.get_cache_state()
-        config_changed = before_state["config"]["mtime"] != after_state["config"]["mtime"] or before_state["config"]["source"] != after_state["config"]["source"]
-        keywords_changed = before_state["keywords"]["mtime"] != after_state["keywords"]["mtime"] or before_state["keywords"]["source"] != after_state["keywords"]["source"]
-
-        now = datetime.now(timezone.utc)
-        self.bot.last_config_reload_at = now
-        self.bot.last_keywords_reload_at = now
-
-        federated_guild_ids = self.bot.config.get("federated_guild_ids", [])
-        server_keywords = keywords_data.get("per_server_keywords", {})
-
-        for guild_id in federated_guild_ids:
-            guild_id_str = str(guild_id)
-            if guild_id_str not in server_keywords:
-                logger.info(f"New server ID {guild_id_str} found in config. Populating per-server keywords...")
-                server_keywords[guild_id_str] = {
-                    "username_keywords": {"substring": [], "smart": []},
-                    "bio_and_message_keywords": {"simple_keywords": [], "regex_patterns": []}
-                }
-                await data_manager.save_keywords(keywords_data, guild_id=guild_id_str)
+        config_changed = before_state["config"] != after_state["config"]
+        keywords_changed = before_state["keywords"] != after_state["keywords"]
+        self.bot.last_config_reload_at = self.bot.last_keywords_reload_at = datetime.now(timezone.utc)
 
         await interaction.followup.send(
             f"✅ **Config, keywords, and threat lists reloaded successfully.**\n"
@@ -187,36 +166,21 @@ class OwnerCommands(commands.Cog):
                 return "never"
             return f"<t:{int(dt.timestamp())}:R>"
 
-        last_config = self.bot.last_config_reload_at
-        last_keywords = self.bot.last_keywords_reload_at
-
-        embed = discord.Embed(
-            title="🧭 Config Cache Status",
-            color=discord.Color.blue(),
-            timestamp=now
-        )
-        embed.add_field(
-            name="Config Cache",
-            value=(
-                f"Source: **{state['config']['source'] or 'unknown'}**\n"
-                f"Cache revision: `{state['config']['mtime']}`\n"
-                f"YAML revision: `{state['config']['yaml_mtime']}`\n"
-                f"Legacy mtime: `{state['config']['legacy_mtime']}`\n"
-                f"Last reload: {fmt_dt(last_config)}"
-            ),
-            inline=False
-        )
-        embed.add_field(
-            name="Keywords Cache",
-            value=(
-                f"Source: **{state['keywords']['source'] or 'unknown'}**\n"
-                f"Cache revision: `{state['keywords']['mtime']}`\n"
-                f"YAML revision: `{state['keywords']['yaml_mtime']}`\n"
-                f"Legacy mtime: `{state['keywords']['legacy_mtime']}`\n"
-                f"Last reload: {fmt_dt(last_keywords)}"
-            ),
-            inline=False
-        )
+        embed = discord.Embed(title="🧭 Config Cache Status", color=discord.Color.blue(), timestamp=now)
+        for key, last_reload in (("config", self.bot.last_config_reload_at),
+                                 ("keywords", self.bot.last_keywords_reload_at)):
+            cache = state[key]
+            embed.add_field(
+                name=f"{key.capitalize()} Cache",
+                value=(
+                    f"Source: **{cache['source'] or 'unknown'}**\n"
+                    f"Cache revision: `{cache['mtime']}`\n"
+                    f"YAML revision: `{cache['yaml_mtime']}`\n"
+                    f"Legacy mtime: `{cache['legacy_mtime']}`\n"
+                    f"Last reload: {fmt_dt(last_reload)}"
+                ),
+                inline=False,
+            )
         await interaction.followup.send(embed=embed, ephemeral=True)
 
     @app_commands.command(name="zhealthcheck", description="[Owner Only] Checks runtime paths, alert channels, and background tasks.")
@@ -267,21 +231,21 @@ class OwnerCommands(commands.Cog):
     @is_bot_owner()
     async def add_global_username_substring(self, interaction: discord.Interaction, keyword: str):
         await interaction.response.defer(ephemeral=True)
-        await add_global_keyword_to_list(interaction, keyword, "username_keywords", "substring")
+        await change_keyword(interaction, keyword, "username_keywords", "substring", add=True, is_global=True)
 
     @app_commands.command(name="zadd-global-name-smart", description="[Owner Only] Adds a SMART keyword to the GLOBAL list.")
     @app_commands.describe(keyword="The keyword to add globally (e.g., 'mod').")
     @is_bot_owner()
     async def add_global_username_smart(self, interaction: discord.Interaction, keyword: str):
         await interaction.response.defer(ephemeral=True)
-        await add_global_keyword_to_list(interaction, keyword, "username_keywords", "smart")
+        await change_keyword(interaction, keyword, "username_keywords", "smart", add=True, is_global=True)
 
     @app_commands.command(name="zadd-global-bio-msg-keyword", description="[Owner Only] Adds a BIO keyword to the GLOBAL list.")
     @app_commands.describe(keyword="The keyword or phrase to add globally.")
     @is_bot_owner()
     async def add_global_bio_keyword(self, interaction: discord.Interaction, keyword: str):
         await interaction.response.defer(ephemeral=True)
-        await add_global_keyword_to_list(interaction, keyword, "bio_and_message_keywords", "simple_keywords")
+        await change_keyword(interaction, keyword, "bio_and_message_keywords", "simple_keywords", add=True, is_global=True)
 
     @app_commands.command(name="zadd-global-regex", description="[OWNER ONLY] Adds a regex pattern to the GLOBAL list.")
     @app_commands.describe(pattern="The exact regex pattern to add globally.")
@@ -295,21 +259,21 @@ class OwnerCommands(commands.Cog):
     @is_bot_owner()
     async def remove_global_username_substring(self, interaction: discord.Interaction, keyword: str):
         await interaction.response.defer(ephemeral=True)
-        await remove_global_keyword_from_list(interaction, keyword, "username_keywords", "substring")
+        await change_keyword(interaction, keyword, "username_keywords", "substring", add=False, is_global=True)
 
     @app_commands.command(name="zrm-global-name-smart", description="[Owner Only] Removes a SMART keyword from the GLOBAL list.")
     @app_commands.describe(keyword="The exact keyword to remove globally.")
     @is_bot_owner()
     async def remove_global_username_smart(self, interaction: discord.Interaction, keyword: str):
         await interaction.response.defer(ephemeral=True)
-        await remove_global_keyword_from_list(interaction, keyword, "username_keywords", "smart")
+        await change_keyword(interaction, keyword, "username_keywords", "smart", add=False, is_global=True)
 
     @app_commands.command(name="zrm-global-bio-msg-keyword", description="[Owner Only] Removes a BIO keyword from the GLOBAL list.")
     @app_commands.describe(keyword="The exact keyword to remove globally.")
     @is_bot_owner()
     async def remove_global_bio_keyword(self, interaction: discord.Interaction, keyword: str):
         await interaction.response.defer(ephemeral=True)
-        await remove_global_keyword_from_list(interaction, keyword, "bio_and_message_keywords", "simple_keywords")
+        await change_keyword(interaction, keyword, "bio_and_message_keywords", "simple_keywords", add=False, is_global=True)
 
     @app_commands.command(name="zrm-global-regex-by-id", description="[OWNER ONLY] Removes a regex from the GLOBAL list by its ID.")
     @app_commands.describe(index="The numerical ID of the global regex pattern to remove.")
@@ -322,46 +286,7 @@ class OwnerCommands(commands.Cog):
     @app_commands.describe(index="The numerical ID of the global regex pattern to edit.", pattern="The new regex pattern.")
     @is_bot_owner()
     async def edit_global_regex_by_id(self, interaction: discord.Interaction, index: int, pattern: str):
-        await interaction.response.defer(ephemeral=True)
-
-        if index <= 0:
-            await interaction.followup.send("❌ Index must be a positive number. Use `/list-keywords` to find the correct ID.")
-            return
-
-        try:
-            re.compile(pattern)
-        except re.error as e:
-            await interaction.followup.send(f"❌ **Invalid Regex:** That pattern is not valid.\n`{e}`\nPlease test your pattern with `/test-regex` first.")
-            return
-
-        keywords_data = await data_manager.load_keywords()
-        target_list = keywords_data.get("global_keywords", {}).get("bio_and_message_keywords", {}).get("regex_patterns", [])
-        real_index = index - 1
-
-        if not target_list or not (0 <= real_index < len(target_list)):
-            await interaction.followup.send(f"❌ Invalid ID **`{index}`**. There is no regex pattern with that ID in the GLOBAL list. Use `/list-keywords` to see available IDs.")
-            return
-
-        old_pattern = target_list[real_index]
-        if pattern == old_pattern:
-            await interaction.followup.send("ℹ️ The new regex is identical to the current entry. No changes were made.")
-            return
-
-        if pattern in target_list:
-            await interaction.followup.send("⚠️ That regex pattern already exists in the GLOBAL list under a different ID. No changes were made.")
-            return
-
-        embed = discord.Embed(
-            title="Confirm Global Regex Edit",
-            description="Please confirm you want to replace this GLOBAL regex pattern.",
-            color=discord.Color.orange()
-        )
-        embed.add_field(name="ID", value=f"`{index}`", inline=True)
-        embed.add_field(name="Old Pattern", value=f"`{old_pattern}`", inline=False)
-        embed.add_field(name="New Pattern", value=f"`{pattern}`", inline=False)
-
-        view = ConfirmRegexEditView(author=interaction.user, index=index, new_pattern=pattern, is_global=True)
-        await interaction.followup.send(embed=embed, view=view, ephemeral=True)
+        await ConfirmRegexEditView.prompt(interaction, None, index, pattern)
 
     @app_commands.command(name="admin-backfill-banlist", description="[OWNER ONLY] Populates the master ban list from historical audit logs.")
     @is_bot_owner()
@@ -436,28 +361,12 @@ class OwnerCommands(commands.Cog):
                 continue
 
         await progress_message.edit(content=f"⚙️ **Phase 3/4:** Reconciling `{len(potential_bans)}` bans against `{len(unbanned_users)}` unbans...")
-        reconciled_bans = {
-            user_id: ban_data
-            for user_id, ban_data in potential_bans.items()
-            if user_id not in unbanned_users
-        }
-
-        await progress_message.edit(content=f"🛡️ **Phase 4/4:** Performing final sanity checks on `{len(reconciled_bans)}` reconciled bans...")
-    
-        initial_ban_count = await data_manager.db_get_ban_count()
-
-        # 1. Convert the reconciled dictionary back into a list of tuples
-        final_import_list = list(reconciled_bans.values())
-
-        # 2. Bulk import to SQLite
+        final_import_list = [ban for uid, ban in potential_bans.items() if uid not in unbanned_users]
         await progress_message.edit(content=f"🛡️ **Phase 4/4:** Writing {len(final_import_list)} records to the database...")
         
-        # db_bulk_import_bans handles "INSERT OR IGNORE" logic internally
         added_count = await data_manager.db_bulk_import_bans(final_import_list)
 
-        # 3. Get total count for the report
         final_ban_count = await data_manager.db_get_ban_count()
-        newly_added_count = max(0, final_ban_count - initial_ban_count)
 
         completion_embed = discord.Embed(
             title="✅ Historical Backfill Complete",
@@ -467,10 +376,9 @@ class OwnerCommands(commands.Cog):
         completion_embed.add_field(name="Found in Logs", value=f"`{len(final_import_list)}`", inline=True)
         completion_embed.add_field(name="New to Database", value=f"`{added_count}`", inline=True)
         completion_embed.add_field(name="Total Bans", value=f"`{final_ban_count}`", inline=True)
-        completion_embed.set_footer(text="This command can now be removed from the code.")
 
         await progress_message.edit(content=None, embed=completion_embed)
-        logger.info(f"Historical backfill complete. Added {newly_added_count} new bans to the master list.")
+        logger.info(f"Historical backfill complete. Added {added_count} new bans to the master list.")
 
     @app_commands.command(name="zsync", description="[OWNER ONLY] Syncs the command tree with Discord.")
     @is_bot_owner()
@@ -497,30 +405,7 @@ class OwnerCommands(commands.Cog):
             await interaction.followup.send("The federated ban list is empty. No action needed.", ephemeral=True)
             return
 
-        # --- Simple Confirmation View ---
-        class ConfirmSyncView(discord.ui.View):
-            def __init__(self, author: discord.User):
-                super().__init__(timeout=60.0)
-                self.author = author
-                self.value = None
-            async def interaction_check(self, interaction: discord.Interaction) -> bool:
-                return interaction.user.id == self.author.id
-            @discord.ui.button(label="Confirm Sync", style=discord.ButtonStyle.danger)
-            async def confirm(self, interaction: discord.Interaction, button: discord.ui.Button):
-                self.value = True
-                self.stop()
-                for item in self.children:
-                    item.disabled = True
-                await interaction.response.edit_message(content="✅ **Confirmation received. Starting sync...**", view=self)
-            @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary)
-            async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button):
-                self.value = False
-                self.stop()
-                for item in self.children:
-                    item.disabled = True
-                await interaction.response.edit_message(content="Sync cancelled.", view=self)
-
-        view = ConfirmSyncView(author=interaction.user)
+        view = ConfirmRunView(interaction.user, "Sync", "✅ Starting origin ban sync.")
         await interaction.followup.send(
             f"⚠️ **Are you sure?**\nThis will check all **{len(fed_bans)}** users in the master ban database.\n"
             "If a user is on the list but not banned in their origin server, this script will ban them there.",
@@ -572,8 +457,6 @@ class OwnerCommands(commands.Cog):
             if checked_count % update_interval == 0:
                 await progress_message.edit(content=f"🔍 Sync in progress... {checked_count}/{len(fed_bans)} checked. Applied {missing_bans_applied} missing bans.")
             
-            await asyncio.sleep(0.01) # Be nice to the API
-
         summary_embed = discord.Embed(
             title="✅ Origin Ban Sync Complete",
             color=discord.Color.green() if errors == 0 else discord.Color.orange(),

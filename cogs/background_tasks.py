@@ -25,6 +25,19 @@ USER_ID_TO_PING = 369605002613751818
 CHANNEL_ID_TO_SEND = 1416358313708486748
 GITHUB_REQUEST_TIMEOUT = aiohttp.ClientTimeout(total=30)
 IMPORT_BATCH_SIZE = 1000
+RETRY_NOTICE = "Existing bans retained; next attempt in 24 hours."
+
+
+def _ban_row(profile, owner_id):
+    user_id = data_manager.parse_user_id(str(profile.get("user_id", "")))
+    username = profile.get("username") or profile.get("global_name") or "N/A"
+    if user_id is None or not isinstance(username, str):
+        return None
+    return (
+        str(user_id), username, "Added via automated external list sync.", 0, "External Import (imimim)",
+        owner_id, datetime.now(timezone.utc).isoformat(), "N/A",
+    )
+
 
 class BackgroundTasks(commands.Cog):
     def __init__(self, bot: 'AntiScamBot'):
@@ -32,11 +45,9 @@ class BackgroundTasks(commands.Cog):
 
     @commands.Cog.listener()
     async def on_ready(self):
-        # This ensures the task runs once on startup, then begins its loop.
-        if not self.sync_external_bans.is_running():
-            self.sync_external_bans.start()
-        if not self.refresh_config_cache.is_running():
-            self.refresh_config_cache.start()
+        for loop in (self.sync_external_bans, self.refresh_config_cache):
+            if not loop.is_running():
+                loop.start()
 
     def cog_unload(self):
         self.sync_external_bans.cancel()
@@ -50,7 +61,7 @@ class BackgroundTasks(commands.Cog):
             return
 
         summary_title = "External Ban List Sync Failed"
-        summary_description = "Sync did not complete. Existing bans retained; next attempt in 24 hours."
+        summary_description = f"Sync did not complete. {RETRY_NOTICE}"
         summary_color = discord.Color.red()
         new_users_added_count = 0
         total_profiles_scanned = 0
@@ -69,10 +80,7 @@ class BackgroundTasks(commands.Cog):
                 async with session.get(api_url) as response:
                     if response.status != 200:
                         logger.error(f"BACKGROUND TASK: Failed to list repo contents. Status: {response.status}")
-                        summary_description = (
-                            f"GitHub source unavailable (HTTP {response.status}). "
-                            "Existing bans retained; next attempt in 24 hours."
-                        )
+                        summary_description = f"GitHub source unavailable (HTTP {response.status}). {RETRY_NOTICE}"
                         return
                     files_data = await response.json()
                 
@@ -83,9 +91,7 @@ class BackgroundTasks(commands.Cog):
                 ]
                 if not jsonl_files:
                     logger.warning("BACKGROUND TASK: No matching master_part_*.jsonl files found in the repository.")
-                    summary_description = (
-                        "No matching ban-list files found. Existing bans retained; next attempt in 24 hours."
-                    )
+                    summary_description = f"No matching ban-list files found. {RETRY_NOTICE}"
                     return
                 
                 logger.info(f"BACKGROUND TASK: Found {len(jsonl_files)} files to process: {jsonl_files}")
@@ -101,7 +107,6 @@ class BackgroundTasks(commands.Cog):
                     new_users_added_count += await data_manager.db_bulk_import_bans(rows)
                     batch.clear()
 
-                failed_files = 0
                 downloaded_files = 0
                 invalid_rows = 0
                 for file_path in jsonl_files:
@@ -110,7 +115,6 @@ class BackgroundTasks(commands.Cog):
                         async with session.get(raw_url) as response:
                             if response.status != 200:
                                 logger.error("BACKGROUND TASK: Failed to download %s (HTTP %s)", file_path, response.status)
-                                failed_files += 1
                                 continue
                             # aiohttp bounds its line buffer; oversized lines fail this file safely.
                             async for raw_line in response.content:
@@ -118,41 +122,30 @@ class BackgroundTasks(commands.Cog):
                                     continue
                                 try:
                                     profile = json.loads(raw_line)
-                                    if not isinstance(profile, dict):
-                                        raise ValueError("Expected a profile object")
-                                    total_profiles_scanned += 1
-                                    if profile.get("bot", False):
-                                        bot_profiles_skipped += 1
-                                        continue
-                                    user_id = str(profile.get("user_id") or "")
-                                    if not user_id.isascii() or not user_id.isdigit() or int(user_id) <= 0:
-                                        raise ValueError("Invalid user ID")
-                                    user_id = str(int(user_id))
-                                    username = profile.get("username") or profile.get("global_name") or "N/A"
-                                    if not isinstance(username, str):
-                                        raise ValueError("Invalid username")
-                                except (ValueError, UnicodeError):
+                                except ValueError:
+                                    profile = None
+                                if not isinstance(profile, dict):
                                     invalid_rows += 1
                                     continue
-                                batch.setdefault(user_id, (
-                                    user_id, username,
-                                    "Added via automated external list sync.", 0, "External Import (imimim)",
-                                    bot_owner_id, datetime.now(timezone.utc).isoformat(), "N/A"
-                                ))
+                                total_profiles_scanned += 1
+                                if profile.get("bot", False):
+                                    bot_profiles_skipped += 1
+                                    continue
+                                row = _ban_row(profile, bot_owner_id)
+                                if row is None:
+                                    invalid_rows += 1
+                                    continue
+                                batch.setdefault(row[0], row)
                                 if len(batch) >= IMPORT_BATCH_SIZE:
                                     await flush_batch()
                         downloaded_files += 1
                     except (aiohttp.ClientError, TimeoutError, ValueError, LineTooLong) as exc:
-                        failed_files += 1
                         logger.warning("BACKGROUND TASK: Failed to download %s: %s", file_path, type(exc).__name__)
                 if batch:
                     await flush_batch()
-                current_db_count = await data_manager.db_get_ban_count()
+                failed_files = len(jsonl_files) - downloaded_files
                 if not downloaded_files and not total_profiles_scanned:
-                    summary_description = (
-                        f"All {failed_files} ban-list downloads failed. "
-                        "Existing bans retained; next attempt in 24 hours."
-                    )
+                    summary_description = f"All {failed_files} ban-list downloads failed. {RETRY_NOTICE}"
                     return
                 summary_description = (
                     f"**Profiles Scanned:** `{total_profiles_scanned}`\n"
@@ -174,6 +167,7 @@ class BackgroundTasks(commands.Cog):
                     )
 
                 if new_users_added_count > 0:
+                    current_db_count = await data_manager.db_get_ban_count()
                     logger.info(f"✅ Merge complete! Database updated with {new_users_added_count} new entries.")
                 else:
                     logger.info("No new users to add from external list.")
@@ -183,7 +177,7 @@ class BackgroundTasks(commands.Cog):
             summary_title = "Sync Failed: Unexpected Error"
             summary_description = (
                 f"Sync interrupted ({type(e).__name__}). "
-                f"New users already added: {new_users_added_count}. Existing bans retained; next attempt in 24 hours."
+                f"New users already added: {new_users_added_count}. {RETRY_NOTICE}"
             )
             summary_color = discord.Color.red()
         
@@ -213,16 +207,12 @@ class BackgroundTasks(commands.Cog):
             except Exception:
                 logger.exception("BACKGROUND TASK: Failed to send sync notification; scheduled sync remains enabled.")
 
-    @sync_external_bans.before_loop
-    async def before_sync(self):
-        await self.bot.wait_until_ready()
-
     @tasks.loop(seconds=60)
     async def refresh_config_cache(self):
         """Periodically refresh config/keywords to pick up file edits without hot-path I/O."""
         try:
             screening_handler.prune_screening_caches(self.bot)
-            before_state = data_manager.get_cache_state()
+            config_before, keywords_before = data_manager.get_cache_revisions()
             new_config = data_manager.load_federation_config(refresh=True)
             if new_config:
                 self.bot.config = new_config
@@ -230,16 +220,17 @@ class BackgroundTasks(commands.Cog):
             if keywords_data:
                 self.bot.suspicious_identity_tags = keywords_data.get("global_keywords", {}).get("suspicious_identity_tags", [])
             self.bot.scam_server_ids = data_manager.load_scam_servers()
-            after_state = data_manager.get_cache_state()
-            if before_state["config"]["mtime"] != after_state["config"]["mtime"]:
+            config_after, keywords_after = data_manager.get_cache_revisions()
+            if config_before != config_after:
                 self.bot.last_config_reload_at = datetime.now(timezone.utc)
-            if before_state["keywords"]["mtime"] != after_state["keywords"]["mtime"]:
+            if keywords_before != keywords_after:
                 self.bot.last_keywords_reload_at = datetime.now(timezone.utc)
         except Exception as e:
             logger.error(f"CONFIG REFRESH: Failed to reload config/keywords: {e}", exc_info=True)
 
+    @sync_external_bans.before_loop
     @refresh_config_cache.before_loop
-    async def before_refresh(self):
+    async def wait_until_ready(self):
         await self.bot.wait_until_ready()
 
 async def setup(bot: 'AntiScamBot'):

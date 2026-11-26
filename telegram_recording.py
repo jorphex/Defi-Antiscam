@@ -6,9 +6,9 @@ from logging.handlers import RotatingFileHandler
 import os
 from pathlib import Path
 
-from telegram import MessageEntity
+from telegram import Chat, MessageEntity
 
-from telegram_content import TELEGRAM_URL, URL_TRAILING, custom_emoji_count, inline_button_urls
+from telegram_content import custom_emoji_count, inline_button_urls, text_urls
 
 logger = logging.getLogger("antiscam.telegram")
 
@@ -48,20 +48,13 @@ class JsonlRecorder:
                 )
                 self.handler.setFormatter(logging.Formatter("%(message)s"))
             self.handler.handle(logging.LogRecord(logger.name, logging.INFO, "", 0, payload, (), None))
-            return True
         except Exception as error:
             logger.error("Telegram recording failed (%s); screening continues", type(error).__name__)
-            return False
 
     def close(self):
         if self.handler is not None:
             self.handler.close()
             self.handler = None
-
-
-def text_urls(text):
-    return list(dict.fromkeys(match.group(0).rstrip(URL_TRAILING)
-                             for match in TELEGRAM_URL.finditer(text or "")))
 
 
 def event_record(chat, actor, group, event, rich, *, message=None, update_id=None, observed_at=None):
@@ -84,7 +77,7 @@ def event_record(chat, actor, group, event, rich, *, message=None, update_id=Non
         "observed_at": observed_at, "update_id": update_id,
         "chat_id": chat.id, "group": group.name, "event": event,
         "user_id": actor.id if actor else None,
-        "actor_type": "channel" if getattr(actor, "type", None) else "user" if actor else "unknown",
+        "actor_type": "channel" if isinstance(actor, Chat) else "user" if actor else "unknown",
         "name": name, "first_name": getattr(actor, "first_name", None),
         "last_name": getattr(actor, "last_name", None), "username": getattr(actor, "username", None),
         "message_id": message.message_id if message else None,

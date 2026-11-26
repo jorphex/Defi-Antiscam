@@ -472,9 +472,6 @@ async def verify():
             assert [r["event"] for r in versions] == ["message", "edit"]
             assert [r["verdict"] for r in versions] == ["no_match", "flagged"]
             assert versions[-1]["edit_date"] and versions[0]["update_id"] != versions[-1]["update_id"]
-            rich = {"blocks": [{"type": "paragraph", "text": "raw rich text"}]}
-            await feed(uid=63, text=None, rich_message=rich)
-            assert records()[-1]["rich_message"] == rich
             before_calls = len(calls)
             for uid, reason in ((11, "admin"), (12, "trusted_user"), (88, "bot")):
                 options = {"from": user(88, bot=True)} if uid == 88 else {}

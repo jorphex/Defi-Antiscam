@@ -38,7 +38,6 @@ def test_text_against_regex(text_to_check: str, regex_patterns: list[str], regex
                 _remember_excerpt(evidence, label, text_to_check, *match.span())
         except re.error as e:
             logger.warning(f"Invalid regex pattern encountered during test: '{pattern}' - {e}")
-            continue
 
     return triggered_patterns
 
@@ -109,16 +108,8 @@ def check_text_for_keywords(text_to_check: str, ruleset: dict, regex_source_labe
             triggered.append(keyword)
             _remember_excerpt(evidence, keyword, normalized_source, *match.span())
 
-    # --- Regex Pattern Check (Against ORIGINAL Text) ---
-    regex_patterns = ruleset.get("regex_patterns", [])
-    if regex_patterns:
-        matched_regex_patterns = test_text_against_regex(
-            text_to_check,
-            regex_patterns,
-            regex_source_label=regex_source_label,
-            evidence=evidence,
-        )
-        if matched_regex_patterns:
-            triggered.extend(matched_regex_patterns)
+    triggered.extend(test_text_against_regex(
+        text_to_check, ruleset.get("regex_patterns", []), regex_source_label, evidence=evidence,
+    ))
 
     return list(dict.fromkeys(triggered))

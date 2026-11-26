@@ -33,6 +33,11 @@ from config import (
 
 logger = logging.getLogger()
 DB_FILE = os.path.join(DATA_DIR, "antiscam.db")
+INSERT_BAN = """
+    INSERT OR IGNORE INTO bans
+        (user_id, username, reason, origin_guild_id, origin_guild_name, moderator_id, timestamp, bio_at_import)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+"""
 
 # Only active/waiting users retain a lock. No unbounded per-user cache.
 _ban_action_locks = WeakValueDictionary()
@@ -86,9 +91,7 @@ class KeywordRulesetModel(BaseModel):
     username_keywords: UsernameKeywordsModel = UsernameKeywordsModel()
     bio_and_message_keywords: BioMessageKeywordsModel = BioMessageKeywordsModel()
 
-class GlobalKeywordsModel(BaseModel):
-    username_keywords: UsernameKeywordsModel = UsernameKeywordsModel()
-    bio_and_message_keywords: BioMessageKeywordsModel = BioMessageKeywordsModel()
+class GlobalKeywordsModel(KeywordRulesetModel):
     suspicious_identity_tags: list[str] = []
 
 class DefaultsModel(BaseModel):
@@ -132,13 +135,12 @@ class ServerConfigModel(BaseModel):
 # --- YAML HELPERS ---
 
 def _read_yaml(path: str) -> Optional[CommentedMap]:
-    if not os.path.exists(path):
+    try:
+        with open(path, encoding="utf-8") as stream:
+            data = _yaml.load(stream)
+    except FileNotFoundError:
         return None
-    with open(path, 'r', encoding='utf-8') as f:
-        data = _yaml.load(f)
-    if data is None:
-        return CommentedMap()
-    return data
+    return CommentedMap() if data is None else data
 
 
 def _atomic_write(path, writer) -> None:
@@ -166,21 +168,19 @@ def ensure_runtime_dirs() -> None:
 
 
 def _compute_yaml_mtime() -> Optional[str]:
-    paths = []
-    if os.path.exists(GLOBAL_CONFIG_FILE):
-        paths.append(GLOBAL_CONFIG_FILE)
+    paths = [GLOBAL_CONFIG_FILE]
     if os.path.isdir(SERVERS_CONFIG_DIR):
-        for filename in os.listdir(SERVERS_CONFIG_DIR):
-            if filename.endswith(".yaml"):
-                paths.append(os.path.join(SERVERS_CONFIG_DIR, filename))
-    if not paths:
-        return None
-    try:
-        # Include every file and its name, so edits/deletions cannot hide behind a newer file.
-        signatures = [(path, os.stat(path).st_mtime_ns, os.stat(path).st_size) for path in sorted(paths)]
-        return hashlib.sha256(repr(signatures).encode()).hexdigest()[:16]
-    except OSError:
-        return None
+        paths.extend(os.path.join(SERVERS_CONFIG_DIR, name)
+                     for name in sorted(os.listdir(SERVERS_CONFIG_DIR)) if name.endswith(".yaml"))
+    signatures = []
+    for path in paths:
+        try:
+            stat = os.stat(path)
+        except FileNotFoundError:
+            continue
+        # Atomic replacements can retain the original size and modification time.
+        signatures.append((path, stat.st_ino, stat.st_mtime_ns, stat.st_size))
+    return hashlib.sha256(repr(signatures).encode()).hexdigest()[:16] if signatures else None
 
 
 def _legacy_mtime(path: str) -> Optional[float]:
@@ -190,28 +190,13 @@ def _legacy_mtime(path: str) -> Optional[float]:
         return None
 
 
-def _model_validate(model_cls, data):
+def _load_yaml_model(path, model):
     try:
-        if hasattr(model_cls, "model_validate"):
-            return model_cls.model_validate(data)
-        return model_cls.parse_obj(data)
+        data = _read_yaml(path)
+        return model.model_validate(data) if data is not None else None
     except ValidationError as e:
-        logger.error(f"Validation error in {model_cls.__name__}: {e}")
+        logger.error("Invalid configuration in %s: %s", path, e)
         return None
-
-
-def _load_global_yaml() -> Optional[GlobalConfigModel]:
-    raw = _read_yaml(GLOBAL_CONFIG_FILE)
-    if raw is None:
-        return None
-    return _model_validate(GlobalConfigModel, raw)
-
-
-def _load_server_yaml(path: str) -> Optional[ServerConfigModel]:
-    raw = _read_yaml(path)
-    if raw is None:
-        return None
-    return _model_validate(ServerConfigModel, raw)
 
 
 def _load_server_configs() -> list[ServerConfigModel]:
@@ -222,7 +207,7 @@ def _load_server_configs() -> list[ServerConfigModel]:
         if not filename.endswith('.yaml'):
             continue
         path = os.path.join(SERVERS_CONFIG_DIR, filename)
-        model = _load_server_yaml(path)
+        model = _load_yaml_model(path, ServerConfigModel)
         if model:
             server_models.append(model)
     return server_models
@@ -238,37 +223,6 @@ def _load_legacy_json(path: str) -> Optional[dict]:
             logger.error(f"Could not decode legacy JSON at {path}.")
             return None
 
-
-def _keyword_ruleset_to_dict(ruleset: KeywordRulesetModel) -> dict:
-    data = _model_dump(ruleset)
-    # Ensure optional keys exist
-    data.setdefault("username_keywords", {"substring": [], "smart": []})
-    data.setdefault("bio_and_message_keywords", {"simple_keywords": [], "regex_patterns": [], "whitelisted_domains_regex": []})
-    data["username_keywords"].setdefault("substring", [])
-    data["username_keywords"].setdefault("smart", [])
-    data["bio_and_message_keywords"].setdefault("simple_keywords", [])
-    data["bio_and_message_keywords"].setdefault("regex_patterns", [])
-    data["bio_and_message_keywords"].setdefault("whitelisted_domains_regex", [])
-    return data
-
-
-def _global_keywords_to_dict(global_keywords: GlobalKeywordsModel) -> dict:
-    data = _model_dump(global_keywords)
-    data.setdefault("username_keywords", {"substring": [], "smart": []})
-    data.setdefault("bio_and_message_keywords", {"simple_keywords": [], "regex_patterns": [], "whitelisted_domains_regex": []})
-    data["username_keywords"].setdefault("substring", [])
-    data["username_keywords"].setdefault("smart", [])
-    data["bio_and_message_keywords"].setdefault("simple_keywords", [])
-    data["bio_and_message_keywords"].setdefault("regex_patterns", [])
-    data["bio_and_message_keywords"].setdefault("whitelisted_domains_regex", [])
-    data.setdefault("suspicious_identity_tags", [])
-    return data
-
-
-def _model_dump(model) -> dict:
-    if hasattr(model, "model_dump"):
-        return model.model_dump()
-    return model.dict()
 
 # --- DATABASE INITIALIZATION ---
 async def init_db():
@@ -318,35 +272,35 @@ async def db_get_ban(user_id: int | str):
         db.row_factory = aiosqlite.Row
         async with db.execute("SELECT * FROM bans WHERE user_id = ?", (str(user_id),)) as cursor:
             row = await cursor.fetchone()
-            if row:
-                return dict(row)
-            return None
+            return dict(row) if row else None
 
 async def db_add_ban(user_id, username, reason, origin_id, origin_name, mod_id, timestamp, bio=None):
     """
     Adds a ban record without replacing existing evidence or provenance.
     """
     async with aiosqlite.connect(DB_FILE) as db:
-        await db.execute("""
-            INSERT OR IGNORE INTO bans
-            (user_id, username, reason, origin_guild_id, origin_guild_name, moderator_id, timestamp, bio_at_import)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-        """, (str(user_id), username, reason, origin_id, origin_name, mod_id, timestamp, bio))
+        await db.execute(INSERT_BAN, (str(user_id), username, reason, origin_id, origin_name, mod_id, timestamp, bio))
         await db.commit()
 
-async def db_remove_ban(user_id: int | str):
-    """Removes a ban record from the database."""
+async def db_remove_ban(user_id: int | str) -> bool:
     async with ban_action_lock(user_id):
         async with aiosqlite.connect(DB_FILE) as db:
-            await db.execute("DELETE FROM bans WHERE user_id = ?", (str(user_id),))
+            cursor = await db.execute("DELETE FROM bans WHERE user_id = ?", (str(user_id),))
             await db.commit()
+            return cursor.rowcount > 0
 
 async def db_get_ban_count():
     """Returns the total number of banned users."""
     async with aiosqlite.connect(DB_FILE) as db:
         async with db.execute("SELECT COUNT(*) FROM bans") as cursor:
-            result = await cursor.fetchone()
-            return result[0] if result else 0
+            return (await cursor.fetchone())[0]
+
+
+def parse_user_id(value: str) -> int | None:
+    if len(value) > 20 or not value.isascii() or not value.isdecimal():
+        return None
+    user_id = int(value)
+    return user_id if 0 < user_id < 2**64 else None
 
 async def db_bulk_import_bans(ban_list: list[tuple]):
     """
@@ -359,11 +313,7 @@ async def db_bulk_import_bans(ban_list: list[tuple]):
         return 0
 
     async with aiosqlite.connect(DB_FILE) as db:
-        cursor = await db.executemany("""
-            INSERT OR IGNORE INTO bans
-            (user_id, username, reason, origin_guild_id, origin_guild_name, moderator_id, timestamp, bio_at_import)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-        """, ban_list)
+        cursor = await db.executemany(INSERT_BAN, ban_list)
         await db.commit()
         return cursor.rowcount
 
@@ -385,7 +335,7 @@ def is_user_whitelisted(user_id: int | str, config: Optional[dict] = None) -> bo
 # --- CONFIG & KEYWORDS ---
 
 def load_federation_config(*, refresh: bool = False):
-    global _config_cache, _config_cache_mtime
+    global _config_cache, _config_cache_mtime, _config_cache_source
     if _config_cache is not None and not refresh:
         return _config_cache
     ensure_runtime_dirs()
@@ -393,8 +343,7 @@ def load_federation_config(*, refresh: bool = False):
     if _config_cache is not None and yaml_mtime is not None and _config_cache_mtime == yaml_mtime:
         return _config_cache
 
-    global_model = _load_global_yaml()
-    server_models = _load_server_configs()
+    global_model = _load_yaml_model(GLOBAL_CONFIG_FILE, GlobalConfigModel)
 
     if global_model is None:
         legacy = _load_legacy_json(LEGACY_CONFIG_FILE)
@@ -402,44 +351,27 @@ def load_federation_config(*, refresh: bool = False):
             logger.warning("Loaded legacy config JSON. Migrate to YAML for full functionality.")
             _config_cache = legacy
             _config_cache_mtime = _legacy_mtime(LEGACY_CONFIG_FILE)
-            global _config_cache_source
             _config_cache_source = "legacy"
             return legacy
         logger.error("Global config YAML not found or invalid, and no legacy JSON available.")
         return {}
 
-    config = {}
-    config["server_name_to_id"] = global_model.server_name_to_id or {}
-
-    federated_ids = list(global_model.federated_guild_ids or [])
-    if not federated_ids and server_models:
-        federated_ids = [server.guild_id for server in server_models]
-    config["federated_guild_ids"] = federated_ids
-
+    server_models = _load_server_configs()
     defaults = global_model.defaults
-
-    config["bot_owner_id"] = global_model.bot_owner_id
-    config["log_channel_id"] = global_model.log_channel_id
-    config["manual_ban_default_reason"] = global_model.manual_ban_default_reason
-    config["whitelisted_user_ids"] = list(global_model.whitelisted_user_ids or [])
-
-    config["timeout_duration_minutes_default"] = defaults.timeout_duration_minutes
-    config["delete_messages_on_ban_days_default"] = defaults.delete_messages_on_ban_days
-
-    config["flood_detection"] = _model_dump(defaults.flood_detection)
-
-    llm_defaults = _model_dump(defaults.llm_settings)
-    config["llm_settings"] = {
-        "defaults": llm_defaults,
-        "per_guild_settings": {}
+    config = {
+        **global_model.model_dump(exclude={"defaults", "global_keywords"}),
+        "federated_guild_ids": global_model.federated_guild_ids or [server.guild_id for server in server_models],
+        "timeout_duration_minutes_default": defaults.timeout_duration_minutes,
+        "delete_messages_on_ban_days_default": defaults.delete_messages_on_ban_days,
+        "flood_detection": defaults.flood_detection.model_dump(),
+        "llm_settings": {"defaults": defaults.llm_settings.model_dump(), "per_guild_settings": {}},
+        "timeout_duration_minutes_per_guild": {},
+        "delete_messages_on_ban_days_per_guild": {},
+        "moderator_roles_per_guild": {},
+        "whitelisted_roles_per_guild": {},
+        "action_alert_channels": {},
+        "federation_notice_channels": {},
     }
-
-    config["timeout_duration_minutes_per_guild"] = {}
-    config["delete_messages_on_ban_days_per_guild"] = {}
-    config["moderator_roles_per_guild"] = {}
-    config["whitelisted_roles_per_guild"] = {}
-    config["action_alert_channels"] = {}
-    config["federation_notice_channels"] = {}
 
     for server in server_models:
         guild_id_str = str(server.guild_id)
@@ -462,7 +394,7 @@ def load_federation_config(*, refresh: bool = False):
             config["federation_notice_channels"][guild_id_str] = server.channels.federation_notice
 
         if server.llm_settings:
-            config["llm_settings"]["per_guild_settings"][guild_id_str] = _model_dump(server.llm_settings)
+            config["llm_settings"]["per_guild_settings"][guild_id_str] = server.llm_settings.model_dump()
 
     _config_cache = config
     _config_cache_mtime = yaml_mtime
@@ -470,44 +402,28 @@ def load_federation_config(*, refresh: bool = False):
     return config
 
 
-async def add_whitelisted_user_id(user_id: int | str) -> bool:
+async def set_whitelisted_user(user_id: int | str, *, enabled: bool) -> bool:
     normalized_id = int(user_id)
     async with config_lock:
         ensure_runtime_dirs()
-        global _config_cache, _config_cache_mtime, _config_cache_source
-        global_yaml = _read_yaml(GLOBAL_CONFIG_FILE) or CommentedMap()
-        whitelist = list(global_yaml.get("whitelisted_user_ids", []))
-        if normalized_id in whitelist:
+        config = _read_yaml(GLOBAL_CONFIG_FILE)
+        legacy = _load_legacy_json(LEGACY_CONFIG_FILE) if config is None else None
+        if config is None:
+            config = legacy if legacy is not None else CommentedMap()
+        whitelist = get_whitelisted_user_ids(config)
+        if (normalized_id in whitelist) == enabled:
+            load_federation_config(refresh=True)
             return False
-        whitelist.append(normalized_id)
-        whitelist.sort()
-        global_yaml["whitelisted_user_ids"] = whitelist
-        _write_yaml(GLOBAL_CONFIG_FILE, global_yaml)
-        _config_cache = None
-        _config_cache_mtime = None
-        _config_cache_source = None
-
-    load_federation_config()
-    return True
-
-
-async def remove_whitelisted_user_id(user_id: int | str) -> bool:
-    normalized_id = int(user_id)
-    async with config_lock:
-        ensure_runtime_dirs()
-        global _config_cache, _config_cache_mtime, _config_cache_source
-        global_yaml = _read_yaml(GLOBAL_CONFIG_FILE) or CommentedMap()
-        whitelist = list(global_yaml.get("whitelisted_user_ids", []))
-        if normalized_id not in whitelist:
-            return False
-        whitelist.remove(normalized_id)
-        global_yaml["whitelisted_user_ids"] = whitelist
-        _write_yaml(GLOBAL_CONFIG_FILE, global_yaml)
-        _config_cache = None
-        _config_cache_mtime = None
-        _config_cache_source = None
-
-    load_federation_config()
+        if enabled:
+            whitelist.add(normalized_id)
+        else:
+            whitelist.remove(normalized_id)
+        config["whitelisted_user_ids"] = sorted(whitelist)
+        if legacy is not None:
+            _atomic_write(LEGACY_CONFIG_FILE, lambda stream: json.dump(config, stream, indent=4))
+        else:
+            _write_yaml(GLOBAL_CONFIG_FILE, config)
+        load_federation_config(refresh=True)
     return True
 
 
@@ -521,21 +437,17 @@ def load_scam_servers() -> list[int]:
         except json.JSONDecodeError:
             return []
 
+def _read_sync_status():
+    try:
+        with open(SYNC_STATUS_FILE, encoding="utf-8") as stream:
+            return json.load(stream)
+    except FileNotFoundError:
+        return {"synced_guild_ids": []}
+
+
 async def load_sync_status():
     async with sync_status_lock:
-        if not os.path.exists(SYNC_STATUS_FILE):
-            return {"synced_guild_ids": []}
-        with open(SYNC_STATUS_FILE, 'r', encoding='utf-8') as f:
-            try:
-                return json.load(f)
-            except json.JSONDecodeError:
-                return {"synced_guild_ids": []}
-
-async def save_sync_status(data: dict):
-    async with sync_status_lock:
-        ensure_runtime_dirs()
-        with open(SYNC_STATUS_FILE, 'w', encoding='utf-8') as f:
-            json.dump(data, f, indent=4)
+        return _read_sync_status()
 
 def _read_fed_stats():
     if os.path.exists(FED_STATS_FILE):
@@ -575,7 +487,7 @@ async def update_fed_stats(origin_id: int, received_ids, *, unban: bool = False)
 
 async def load_keywords(*, refresh: bool = False):
     async with keywords_lock:
-        global _keywords_cache, _keywords_cache_mtime
+        global _keywords_cache, _keywords_cache_mtime, _keywords_cache_source
         if _keywords_cache is not None and not refresh:
             return _keywords_cache
         ensure_runtime_dirs()
@@ -583,8 +495,7 @@ async def load_keywords(*, refresh: bool = False):
         if _keywords_cache is not None and yaml_mtime is not None and _keywords_cache_mtime == yaml_mtime:
             return _keywords_cache
 
-        global_model = _load_global_yaml()
-        server_models = _load_server_configs()
+        global_model = _load_yaml_model(GLOBAL_CONFIG_FILE, GlobalConfigModel)
 
         if global_model is None:
             legacy = _load_legacy_json(LEGACY_KEYWORDS_FILE)
@@ -592,21 +503,18 @@ async def load_keywords(*, refresh: bool = False):
                 logger.warning("Loaded legacy keywords JSON. Migrate to YAML for full functionality.")
                 _keywords_cache = legacy
                 _keywords_cache_mtime = _legacy_mtime(LEGACY_KEYWORDS_FILE)
-                global _keywords_cache_source
                 _keywords_cache_source = "legacy"
                 return legacy
             logger.error("Global keywords YAML not found or invalid, and no legacy JSON available.")
             return None
 
         keywords_data = {
-            "server_name_to_id": global_model.server_name_to_id or {},
-            "global_keywords": _global_keywords_to_dict(global_model.global_keywords),
-            "per_server_keywords": {},
+            "server_name_to_id": global_model.server_name_to_id,
+            "global_keywords": global_model.global_keywords.model_dump(),
+            "per_server_keywords": {
+                str(server.guild_id): server.keywords.model_dump() for server in _load_server_configs()
+            },
         }
-
-        for server in server_models:
-            guild_id_str = str(server.guild_id)
-            keywords_data["per_server_keywords"][guild_id_str] = _keyword_ruleset_to_dict(server.keywords)
 
         _keywords_cache = keywords_data
         _keywords_cache_mtime = yaml_mtime
@@ -640,20 +548,25 @@ async def save_keywords(keywords_data: dict, *, guild_id: int | str | None = Non
 
 
 def get_cache_state() -> dict:
+    yaml_mtime = _compute_yaml_mtime()
     return {
         "config": {
             "mtime": _config_cache_mtime,
             "source": _config_cache_source,
-            "yaml_mtime": _compute_yaml_mtime(),
+            "yaml_mtime": yaml_mtime,
             "legacy_mtime": _legacy_mtime(LEGACY_CONFIG_FILE),
         },
         "keywords": {
             "mtime": _keywords_cache_mtime,
             "source": _keywords_cache_source,
-            "yaml_mtime": _compute_yaml_mtime(),
+            "yaml_mtime": yaml_mtime,
             "legacy_mtime": _legacy_mtime(LEGACY_KEYWORDS_FILE),
         }
     }
+
+
+def get_cache_revisions():
+    return (_config_cache_mtime, _config_cache_source), (_keywords_cache_mtime, _keywords_cache_source)
 
 
 def load_system_prompt() -> str:
@@ -668,14 +581,14 @@ async def db_search_bans(query: str, *, limit: int = 5, offset: int = 0):
     async with aiosqlite.connect(DB_FILE) as db:
         db.row_factory = aiosqlite.Row
         await db.execute("BEGIN")  # Keep count and page in one short read snapshot.
-        condition = "user_id = ?" if query.isdigit() else "username LIKE ?"
-        params = (query,) if query.isdigit() else (f"%{query}%",)
-        async with db.execute(f"SELECT COUNT(*) FROM bans WHERE {condition}", params) as cursor:
+        user_id = parse_user_id(query)
+        condition, value = ("user_id = ?", str(user_id)) if user_id else ("username LIKE ?", f"%{query}%")
+        async with db.execute(f"SELECT COUNT(*) FROM bans WHERE {condition}", (value,)) as cursor:
             total = (await cursor.fetchone())[0]
         offset = min(offset, max(0, (total - 1) // limit) * limit)
         async with db.execute(
             f"SELECT user_id, username, origin_guild_name, reason FROM bans WHERE {condition} "
-            "ORDER BY user_id LIMIT ? OFFSET ?", (*params, limit, offset)
+            "ORDER BY user_id LIMIT ? OFFSET ?", (value, limit, offset)
         ) as cursor:
             rows = await cursor.fetchall()
         return [(row["user_id"], dict(row)) for row in rows], total
@@ -707,17 +620,10 @@ async def get_onboarding_counts(guild_id: int) -> dict[str, int]:
 
 async def mark_onboarding_complete(guild_id: int) -> None:
     async with sync_status_lock:
-        if os.path.exists(SYNC_STATUS_FILE):
-            with open(SYNC_STATUS_FILE, encoding="utf-8") as file:
-                status = json.load(file)
-        else:
-            status = {"synced_guild_ids": []}
+        status = _read_sync_status()
         if guild_id not in status["synced_guild_ids"]:
             status["synced_guild_ids"].append(guild_id)
-        temporary = SYNC_STATUS_FILE + ".tmp"
-        with open(temporary, "w", encoding="utf-8") as file:
-            json.dump(status, file, indent=4)
-        os.replace(temporary, SYNC_STATUS_FILE)
+            _atomic_write(SYNC_STATUS_FILE, lambda stream: json.dump(status, stream, indent=4))
 
 
 async def get_onboarding_review_ids(guild_id: int) -> list[str]:

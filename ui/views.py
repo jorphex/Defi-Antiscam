@@ -3,25 +3,31 @@
 import discord
 import re
 import asyncio
-from typing import Optional, TYPE_CHECKING
+from typing import TYPE_CHECKING
 from datetime import datetime, timezone
 from config import logger
 import data_manager
 from utils.federation_handler import process_federated_ban, process_federated_unban
-from utils.command_helpers import edit_regex_by_id
-from utils.checks import check_moderator
-from utils.helpers import get_delete_days_for_guild, truncate_audit_reason
-from screening_handler import test_text_against_regex
+from utils.command_helpers import MISSING_KEYWORDS, edit_regex_by_id, prepare_regex_edit, regex_patterns
+from utils.checks import check_moderator, federated_ban_block_reason
+from utils.helpers import DISCORD_REQUEST_ERRORS, get_delete_days_for_guild, truncate_audit_reason
+from utils.text_filters import test_text_against_regex
 
 if TYPE_CHECKING:
     from antiscam import AntiScamBot
 
 # --- MODALS ---
-class RegexTestModal(discord.ui.Modal, title="Regex Test"):
-    def __init__(self, pattern: str, compiled_regex: re.Pattern):
+class RegexModal(discord.ui.Modal):
+    async def on_error(self, interaction: discord.Interaction, error: Exception):
+        logger.error("Regex test failed", exc_info=error)
+        send = interaction.followup.send if interaction.response.is_done() else interaction.response.send_message
+        await send("An unexpected error occurred. Please check the logs.", ephemeral=True)
+
+
+class RegexTestModal(RegexModal, title="Regex Test"):
+    def __init__(self, compiled_regex: re.Pattern):
         super().__init__()
-        self.pattern = pattern
-        self.compiled_regex = compiled_regex
+        self.regex = compiled_regex
 
     sample_text = discord.ui.TextInput(
         label="Sample Text", style=discord.TextStyle.paragraph,
@@ -31,389 +37,282 @@ class RegexTestModal(discord.ui.Modal, title="Regex Test"):
 
     async def on_submit(self, interaction: discord.Interaction):
         await interaction.response.defer(ephemeral=True)
-        text_to_test = self.sample_text.value
-
-        # Match against the original text, which mirrors production regex screening.
-        match = self.compiled_regex.search(text_to_test)
-        
+        sample = self.sample_text.value
+        match = self.regex.search(sample)
+        embed = discord.Embed(
+            title="✅ Regex Test: Match Found" if match else "❌ Regex Test: No Match",
+            color=discord.Color.green() if match else discord.Color.orange(),
+        )
         if match:
-            embed = discord.Embed(title="✅ Regex Test: Match Found", color=discord.Color.green())
-            embed.add_field(name="Matched Text", value=f"`{match.group(0)}`", inline=False)
-        else:
-            embed = discord.Embed(title="❌ Regex Test: No Match", color=discord.Color.orange())
-        
-        embed.add_field(name="Pattern", value=f"`{self.pattern}`", inline=False)
-        # Show the original text so the user sees what they pasted
-        embed.add_field(name="Original Sample Text", value=f"```{text_to_test}```", inline=False)
-        # Regex screening does not normalize text; the original text is the source of truth.
-
+            embed.add_field(name="Matched Text", value=f"`{match[0]}`", inline=False)
+        embed.add_field(name="Pattern", value=f"`{self.regex.pattern[:1022]}`", inline=False)
+        embed.add_field(name="Original Sample Text", value=f"```{sample}```", inline=False)
         await interaction.followup.send(embed=embed, ephemeral=True)
 
-    async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
-        logger.error(f"Error in RegexTestModal: {error}", exc_info=True)
-        if not interaction.response.is_done():
-            await interaction.response.send_message("An unexpected error occurred. Please check the logs.", ephemeral=True)
-        else:
-            await interaction.followup.send("An unexpected error occurred. Please check the logs.", ephemeral=True)
 
-class TestCurrentRegexModal(discord.ui.Modal, title="Test Against Current Regex"):
-    def __init__(self):
-        super().__init__()
-
+class TestCurrentRegexModal(RegexModal, title="Test Against Current Regex"):
     sample_text = discord.ui.TextInput(
-        label="Sample Text to Test",
-        style=discord.TextStyle.paragraph, # This creates the multi-line text box
+        label="Sample Text to Test", style=discord.TextStyle.paragraph,
         placeholder="Paste the raw, multi-line sample text here...",
-        required=True,
-        max_length=2000,
+        required=True, max_length=2000,
     )
 
     async def on_submit(self, interaction: discord.Interaction):
         await interaction.response.defer(ephemeral=True)
-        
-        text_to_test = self.sample_text.value
-        
-        keywords_data = await data_manager.load_keywords()
-        guild_id_str = str(interaction.guild.id)
-
-        # Gather all applicable regex patterns (local and global)
-        local_patterns = keywords_data.get("per_server_keywords", {}).get(guild_id_str, {}).get("bio_and_message_keywords", {}).get("regex_patterns", [])
-        global_patterns = keywords_data.get("global_keywords", {}).get("bio_and_message_keywords", {}).get("regex_patterns", [])
-        all_patterns = list(set(local_patterns + global_patterns))
-
-        if not all_patterns:
+        keywords = await data_manager.load_keywords()
+        if keywords is None:
+            await interaction.followup.send(MISSING_KEYWORDS, ephemeral=True)
+            return
+        patterns = list(dict.fromkeys(regex_patterns(keywords, interaction.guild.id) + regex_patterns(keywords, None)))
+        if not patterns:
             await interaction.followup.send("There are no regex patterns configured for this server or globally.", ephemeral=True)
             return
-
-        # Use the helper function, but pass the NORMALIZED text
-        matched_patterns = test_text_against_regex(text_to_test, all_patterns)
-
-        if matched_patterns:
-            embed = discord.Embed(title="✅ Regex Test: Match Found", color=discord.Color.green())
-            matched_list = "\n".join([f"- `{p}`" for p in matched_patterns])
-            embed.add_field(name="Matched Patterns", value=matched_list, inline=False)
-        else:
-            embed = discord.Embed(title="❌ Regex Test: No Match", color=discord.Color.orange())
-            embed.add_field(name="Result", value="The provided text did not match any of the current local or global regex patterns.", inline=False)
-
-        # Show the original text
-        embed.add_field(name="Original Sample Text", value=f"```{text_to_test}```", inline=False)
-        # Regex screening does not normalize text; the original text is the source of truth.
-            
+        sample = self.sample_text.value
+        hits = test_text_against_regex(sample, patterns)
+        embed = discord.Embed(
+            title="✅ Regex Test: Match Found" if hits else "❌ Regex Test: No Match",
+            description=f"**Original Sample Text**\n```{sample}```",
+            color=discord.Color.green() if hits else discord.Color.orange(),
+        )
+        if hits:
+            embed.add_field(name="Matched Patterns",
+                            value=truncate_audit_reason("\n".join(f"- `{pattern}`" for pattern in hits), 1024),
+                            inline=False)
         await interaction.followup.send(embed=embed, ephemeral=True)
 
-    async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
-        logger.error(f"Error in TestCurrentRegexModal: {error}", exc_info=True)
-        # Check if response has been sent, as on_submit might have failed after deferring
-        if not interaction.response.is_done():
-            await interaction.response.send_message("An unexpected error occurred. Please check the logs.", ephemeral=True)
-        else:
-            await interaction.followup.send("An unexpected error occurred. Please check the logs.", ephemeral=True)
 
-# --- VIEWS ---
 class ModerationAlertView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         return await check_moderator(interaction)
 
     @staticmethod
-    async def target_id(interaction: discord.Interaction) -> Optional[int]:
-        # Never cache a target on the shared view registered after reconnect/restart.
-        try:
-            footer = interaction.message.embeds[0].footer.text
-            match = re.fullmatch(r"User ID: (\d+)", footer or "")
-            if match:
-                return int(match.group(1))
-        except (IndexError, AttributeError, TypeError, ValueError):
-            pass
+    async def target_id(interaction: discord.Interaction) -> int | None:
+        embeds = interaction.message.embeds
+        if embeds and (footer := embeds[0].footer.text) and footer.startswith("User ID: "):
+            if user_id := data_manager.parse_user_id(footer.removeprefix("User ID: ")):
+                return user_id
         await interaction.followup.send("❌ Could not find a valid user ID in this alert.", ephemeral=True)
         return None
 
 
+def set_alert_status(embed, status):
+    for index, field in enumerate(embed.fields):
+        if field.name == "Status":
+            embed.set_field_at(index, name="Status", value=status, inline=True)
+            break
+
+
 class ScreeningView(ModerationAlertView):
-    def __init__(self, flagged_member_id: Optional[int] = None):
-        super().__init__(timeout=None)
-        self.flagged_member_id = flagged_member_id
+    def __init__(self, state: str = "initial"):
+        super().__init__()
+        self.ban_button.disabled = self.kick_button.disabled = self.ignore_button.disabled = state != "initial"
+        self.unban_button.disabled = state != "banned"
 
-    async def cancel_pending_ai_action(self, interaction: discord.Interaction):
-        bot: 'AntiScamBot' = interaction.client
-        if interaction.message.id in bot.pending_ai_actions:
-            try:
-                bot.pending_ai_actions[interaction.message.id].cancel()
-                del bot.pending_ai_actions[interaction.message.id]
-                logger.info(f"Moderator {interaction.user.name} cancelled pending AI task for alert {interaction.message.id}.")
-            except Exception as e:
-                logger.error(f"Error cancelling pending AI task: {e}")
+    def cancel_pending_ai_action(self, interaction: discord.Interaction):
+        if task := interaction.client.pending_ai_actions.pop(interaction.message.id, None):
+            task.cancel()
 
-    def update_buttons_for_state(self, state: str):
-        """Updates button disabled status based on the user's state.
-        States: 'initial', 'banned', 'kicked'
-        """
-        if state == 'initial':
-            # User is in the server (likely timed out), awaiting action
-            self.ban_button.disabled = False
-            self.kick_button.disabled = False
-            self.ignore_button.disabled = False
-            self.unban_button.disabled = True
-        elif state == 'banned':
-            # User has been banned from the server
-            self.ban_button.disabled = True
-            self.kick_button.disabled = True # Can't kick a banned user
-            self.ignore_button.disabled = True
-            self.unban_button.disabled = False
-        elif state == 'kicked':
-            # User has been kicked, a final action for this alert
-            self.ban_button.disabled = True
-            self.kick_button.disabled = True
-            self.ignore_button.disabled = True
-            self.unban_button.disabled = True
-
-    async def get_user_and_member(self, interaction: discord.Interaction) -> tuple[Optional[discord.User], Optional[discord.Member]]:
-        """
-        Fetches the User object and, if possible, the Member object.
-        The User object is almost always available, while the Member is only if they are in the server.
-        """
-        bot: 'AntiScamBot' = interaction.client
-        target_id = await self.target_id(interaction)
-        if target_id is None:
-            return None, None
-
-        user = bot.get_user(target_id)
-        if not user:
-            try:
-                user = await bot.fetch_user(target_id)
-            except discord.NotFound:
-                await interaction.followup.send("❌ User ID is invalid or the user account was deleted.", ephemeral=True)
-                return None, None
-        
-        member = interaction.guild.get_member(target_id)
-        
-        return user, member
-                
-    async def update_embed(self, interaction: discord.Interaction, status: str, color: discord.Color, state: str = "initial"):
-        view = ScreeningView()
-        view.update_buttons_for_state(state)
-        embed = interaction.message.embeds[0]
+    @classmethod
+    def with_status(cls, embed, status, color, state="initial"):
         embed.color = color
-        for i, field in enumerate(embed.fields):
-            if field.name == "Status":
-                embed.set_field_at(i, name="Status", value=status, inline=True)
-                break
+        set_alert_status(embed, status)
+        return cls(state)
+
+    async def update_embed(self, interaction: discord.Interaction, status: str, color: discord.Color, state: str = "initial"):
+        embed = interaction.message.embeds[0]
+        view = self.with_status(embed, status, color, state)
         await interaction.followup.edit_message(message_id=interaction.message.id, embed=embed, view=view)
 
     @discord.ui.button(label="Ban", style=discord.ButtonStyle.red, custom_id="screening_ban")
     async def ban_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        bot: 'AntiScamBot' = interaction.client
-        await self.cancel_pending_ai_action(interaction)
+        self.cancel_pending_ai_action(interaction)
         await interaction.response.defer()
-        result = await self.get_user_and_member(interaction)
-        if result == (None, None):
+        target_id = await self.target_id(interaction)
+        if target_id is None:
             return
-        user, member = result
-
+        bot = interaction.client
         try:
-            original_embed = interaction.message.embeds[0]
-            descriptive_reason = "Reason not parsed from alert." # Fallback
+            user = bot.get_user(target_id) or await bot.fetch_user(target_id)
+        except discord.NotFound:
+            await interaction.followup.send("❌ User ID is invalid or the user account was deleted.", ephemeral=True)
+            return
+        except discord.HTTPException:
+            logger.exception("Could not resolve screening target %s", target_id)
+            await interaction.followup.send("❌ Could not fetch the user from Discord.", ephemeral=True)
+            return
 
-            original_reason = next((field.value.strip('`') for field in original_embed.fields
-                                    if field.name == "Original Ban Reason"), None)
-            if original_reason:
-                descriptive_reason = original_reason
-            elif "User Banned Elsewhere" in original_embed.title:
-                for field in original_embed.fields:
-                    if "Banned In" in field.name:
-                        descriptive_reason = f"User already banned in {field.name.split(': ')[1]}."
-                        break
-            elif "Flagged User" in original_embed.title:
-                for field in original_embed.fields:
-                    if "Trigger" in field.name:
-                        descriptive_reason = f"Flagged by keyword screening. Trigger: {field.value.strip('`')}."
-                        break
-            elif "Flagged Message" in original_embed.title:
-                for field in original_embed.fields:
-                    if "Trigger" in field.name:
-                        descriptive_reason = f"Flagged for a message. Trigger: {field.value.strip('`')}."
-                        break
-            
-            reason_text = truncate_audit_reason(
-                f"[Federated Action] {descriptive_reason} | AlertID:{interaction.message.id}"
-            )
-            
+        fields = {field.name: field.value for field in interaction.message.embeds[0].fields}
+        reason = fields.get("Original Ban Reason")
+        if reason:
+            reason = reason.strip('`')
+        else:
+            partner = next((name.removeprefix("Banned In: ") for name in fields if name.startswith("Banned In: ")), None)
+            trigger = fields.get("🚩 Trigger") or fields.get("Trigger")
+            if partner:
+                reason = f"User already banned in {partner}."
+            elif trigger:
+                reason = f"Flagged by screening. Trigger: {trigger.strip('`')}."
+            else:
+                reason = "Flagged by screening."
+        audit = truncate_audit_reason(f"[Federated Action] {reason} | AlertID:{interaction.message.id}")
+        try:
             result = await process_federated_ban(
-                bot, interaction.guild, user, interaction.user, reason_text,
-                {"name": "Ban Reason", "value": descriptive_reason}, is_proactive_command=True,
+                bot, interaction.guild, user, interaction.user, audit,
+                {"name": "Ban Reason", "value": reason}, is_proactive_command=True,
             )
-            state = "banned" if result.banned_in(interaction.guild.id) else "initial"
-            await self.update_embed(interaction, result.summary(),
-                discord.Color.red() if result.complete else discord.Color.orange(), state)
-        except Exception as e:
-            logger.error(f"Failed to ban user {self.flagged_member_id}: {e}", exc_info=True)
-            await interaction.followup.send(f"❌ Error banning: {e}", ephemeral=True)
+            await self.update_embed(
+                interaction, result.summary(), discord.Color.red() if result.complete else discord.Color.orange(),
+                "banned" if result.banned_in(interaction.guild.id) else "initial",
+            )
+        except Exception as error:
+            logger.exception("Failed to ban screening target %s", target_id)
+            await interaction.followup.send(f"❌ Error banning: {error}", ephemeral=True)
 
     @discord.ui.button(label="Kick", style=discord.ButtonStyle.primary, custom_id="screening_kick")
     async def kick_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await self.cancel_pending_ai_action(interaction)
+        self.cancel_pending_ai_action(interaction)
         await interaction.response.defer()
-        result = await self.get_user_and_member(interaction)
-        if result == (None, None):
+        target_id = await self.target_id(interaction)
+        if target_id is None:
             return
-        _, member = result
-        
-        if not member:
+        member = interaction.guild.get_member(target_id)
+        if member is None:
             await self.update_embed(interaction, "❌ Kick Failed (User left)", discord.Color.greyple())
             await interaction.followup.send("❌ Cannot kick a user who is not in the server.", ephemeral=True)
             return
-
         try:
-            reason_text = "Kicked by Moderator via screening alert."
-            await member.kick(reason=reason_text)
-            await self.update_embed(interaction, "👢 Kicked", discord.Color.blue(), 'kicked')
-        except Exception as e:
-            logger.error(f"Failed to kick member {self.flagged_member_id}: {e}", exc_info=True)
-            await interaction.followup.send(f"❌ An error occurred while kicking: {e}", ephemeral=True)
+            await member.kick(reason="Kicked by Moderator via screening alert.")
+            await self.update_embed(interaction, "👢 Kicked", discord.Color.blue(), "kicked")
+        except DISCORD_REQUEST_ERRORS as error:
+            logger.exception("Failed to kick screening target %s", target_id)
+            await interaction.followup.send(f"❌ An error occurred while kicking: {error}", ephemeral=True)
 
     @discord.ui.button(label="Unban", style=discord.ButtonStyle.grey, custom_id="screening_unban", disabled=True)
     async def unban_button(self, interaction: discord.Interaction, button: discord.ui.Button):
         await interaction.response.defer()
-
-        # <<< THE FIX: Call the helper function to get/recover the user ID first. >>>
-        result = await self.get_user_and_member(interaction)
-        if result == (None, None):
-            # get_user_and_member already sends an error message if it fails.
+        target_id = await self.target_id(interaction)
+        if target_id is None:
             return
-        
-        # Now we can safely use the user object from the result.
-        user_to_unban, _ = result 
-
         try:
-            reason_text = "[Federated Action] Unbanned by Moderator via screening alert."
-            await interaction.guild.unban(user_to_unban, reason=reason_text)
-            
-            # We need to pass the interaction to update_embed
+            await interaction.guild.unban(
+                discord.Object(id=target_id), reason="[Federated Action] Unbanned by Moderator via screening alert."
+            )
             await self.update_embed(interaction, "🟡 Unbanned", discord.Color.gold())
-
-        except Exception as e:
-            # Use the recovered ID for logging if the initial one was None
-            user_id_for_log = self.flagged_member_id or (user_to_unban.id if user_to_unban else "Unknown")
-            logger.error(f"Failed to unban member {user_id_for_log}: {e}", exc_info=True)
-            await interaction.followup.send(f"❌ Error unbanning: {e}", ephemeral=True)
+        except DISCORD_REQUEST_ERRORS as error:
+            logger.exception("Failed to unban screening target %s", target_id)
+            await interaction.followup.send(f"❌ Error unbanning: {error}", ephemeral=True)
 
     @discord.ui.button(label="Ignore", style=discord.ButtonStyle.grey, custom_id="screening_ignore")
     async def ignore_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await self.cancel_pending_ai_action(interaction)
+        self.cancel_pending_ai_action(interaction)
         await interaction.response.defer()
-        result = await self.get_user_and_member(interaction)
-        if result == (None, None):
+        target_id = await self.target_id(interaction)
+        if target_id is None:
             return
-        _, member = result
-        
-        if member:
+        if member := interaction.guild.get_member(target_id):
             try:
                 await member.timeout(None, reason="Flag marked as safe by Moderator.")
-                logger.info(f"Removed timeout for {member.name} after ignore.")
-            except Exception as e:
-                logger.warning(f"Could not remove timeout for {member.name} on ignore: {e}")
-        
+            except DISCORD_REQUEST_ERRORS:
+                logger.exception("Could not clear timeout for %s", target_id)
         try:
             await interaction.message.delete()
+        except DISCORD_REQUEST_ERRORS:
+            logger.exception("Could not delete screening alert %s", interaction.message.id)
+            await interaction.followup.send("❌ An error occurred during cleanup.", ephemeral=True)
+        else:
             await interaction.followup.send("✅ Alert dismissed.", ephemeral=True)
-        except Exception as e:
-            logger.error(f"Failed to delete screening message: {e}", exc_info=True)
-            if not interaction.response.is_done():
-                 await interaction.followup.send("❌ An error occurred during cleanup.", ephemeral=True)
+
 
 class FederatedAlertView(ModerationAlertView):
-    def __init__(self, banned_user_id: Optional[int] = None):
-        super().__init__(timeout=None)
-        self.banned_user_id = banned_user_id
-
     @discord.ui.button(label="Unban Locally", style=discord.ButtonStyle.secondary, custom_id="fed_alert_unban")
     async def unban_button(self, interaction: discord.Interaction, button: discord.ui.Button):
         await interaction.response.defer()
         target_id = await self.target_id(interaction)
         if target_id is None:
             return
-        user_to_unban = discord.Object(id=target_id)
-        await data_manager.record_onboarding_unban(interaction.guild.id, target_id)
+        guild = interaction.guild
+        await data_manager.record_onboarding_unban(guild.id, target_id)
+        embed = interaction.message.embeds[0]
         try:
-            await interaction.guild.fetch_ban(user_to_unban)
+            await guild.unban(
+                discord.Object(id=target_id), reason="[Local Action] Federated ban reversed by local Moderator."
+            )
         except discord.NotFound:
-            view = FederatedAlertView(target_id)
-            view.unban_button.disabled = True
             await interaction.followup.send("This user is not currently banned in this server.", ephemeral=True)
-            try:
-                embed = interaction.message.embeds[0]
-                if "UPDATE:" not in embed.description:
-                    embed.description += f"\n\n**UPDATE:** Action attempted by {interaction.user.mention}, but user was already unbanned."
-                await interaction.edit_original_response(embed=embed, view=view)
-            except Exception:
-                pass
+            if "UPDATE:" not in (embed.description or ""):
+                embed.description = (
+                    f"{embed.description or ''}\n\n**UPDATE:** Action attempted by {interaction.user.mention}, "
+                    "but user was already unbanned."
+                )
+        except DISCORD_REQUEST_ERRORS as error:
+            logger.exception("Failed to reverse federated ban for %s in %s", target_id, guild.id)
+            await interaction.followup.send(f"❌ An unexpected error occurred while unbanning: {error}", ephemeral=True)
             return
-            
-        try:
-            reason_text = "[Local Action] Federated ban reversed by local Moderator."
-            await interaction.guild.unban(user_to_unban, reason=reason_text)
-            
-            embed = interaction.message.embeds[0]
+        else:
             embed.color = discord.Color.green()
             embed.description += f"\n\n**UPDATE:** User was unbanned from this server by {interaction.user.mention}."
-            view = FederatedAlertView(target_id)
-            view.unban_button.disabled = True
-            
-            await interaction.edit_original_response(embed=embed, view=view)
-            
-            logger.info(f"Federated ban for {target_id} was reversed in {interaction.guild.name} by {interaction.user.name}.")
-        except Exception as e:
-            logger.error(f"Failed to reverse federated ban for {target_id}: {e}", exc_info=True)
-            await interaction.followup.send(f"❌ An unexpected error occurred while unbanning: {e}", ephemeral=True)
+        view = FederatedAlertView()
+        view.unban_button.disabled = True
+        await interaction.edit_original_response(embed=embed, view=view)
+
 
 class FederatedUnbanAlertView(ModerationAlertView):
-    def __init__(self, unbanned_user_id: Optional[int] = None):
-        super().__init__(timeout=None)
-        self.unbanned_user_id = unbanned_user_id
-
     @discord.ui.button(label="Re-Ban Locally", style=discord.ButtonStyle.danger, custom_id="fed_alert_reban")
     async def reban_button(self, interaction: discord.Interaction, button: discord.ui.Button):
         await interaction.response.defer()
-        bot: 'AntiScamBot' = interaction.client
-
         target_id = await self.target_id(interaction)
         if target_id is None:
             return
-        user_to_reban = discord.Object(id=target_id)
+        guild = interaction.guild
+        delete_seconds = get_delete_days_for_guild(interaction.client, guild) * 86400
         try:
-            reason_text = "[Local Action] Federated unban reversed by local Moderator."
-            delete_days = get_delete_days_for_guild(bot, interaction.guild)
-            await interaction.guild.ban(user_to_reban, reason=reason_text, delete_message_seconds=delete_days * 86400)
-            
+            await guild.ban(
+                discord.Object(id=target_id), reason="[Local Action] Federated unban reversed by local Moderator.",
+                delete_message_seconds=delete_seconds,
+            )
             embed = interaction.message.embeds[0]
             embed.color = discord.Color.orange()
             embed.description += f"\n\n**UPDATE:** User was re-banned in this server by {interaction.user.mention}."
-            view = FederatedUnbanAlertView(target_id)
+            view = FederatedUnbanAlertView()
             view.reban_button.disabled = True
             await interaction.message.edit(embed=embed, view=view)
-            logger.info(f"Federated unban for {target_id} was reversed in {interaction.guild.name} by {interaction.user.name}.")
-        except Exception as e:
-            logger.error(f"Failed to reverse federated unban for {target_id}: {e}", exc_info=True)
-            await interaction.followup.send(f"❌ Error re-banning: {e}", ephemeral=True)
+        except DISCORD_REQUEST_ERRORS as error:
+            logger.exception("Failed to reverse federated unban for %s in %s", target_id, guild.id)
+            await interaction.followup.send(f"❌ Error re-banning: {error}", ephemeral=True)
 
-class ConfirmGlobalBanView(discord.ui.View):
-    def __init__(self, bot: 'AntiScamBot', author: discord.User, user_to_ban: discord.User, reason: str):
-        super().__init__(timeout=60.0)
-        self.bot = bot
+
+class ConfirmationView(discord.ui.View):
+    denied_message = "You cannot interact with this confirmation."
+
+    def __init__(self, author: discord.User, timeout: float = 60):
+        super().__init__(timeout=timeout)
         self.author = author
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id == self.author.id:
+            return True
+        await interaction.response.send_message(self.denied_message, ephemeral=True)
+        return False
+
+    def disable_buttons(self):
+        self.stop()
+        for item in self.children:
+            item.disabled = True
+
+
+class ConfirmGlobalBanView(ConfirmationView):
+    def __init__(self, bot: 'AntiScamBot', author: discord.User, user_to_ban: discord.User, reason: str):
+        super().__init__(author)
+        self.bot = bot
         self.user_to_ban = user_to_ban
         self.reason = reason
 
-    async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        if interaction.user.id != self.author.id:
-            await interaction.response.send_message("You cannot interact with this confirmation.", ephemeral=True)
-            return False
-        return True
-
     @discord.ui.button(label="Confirm Global Ban", style=discord.ButtonStyle.danger)
     async def confirm(self, interaction: discord.Interaction, button: discord.ui.Button):
-        for item in self.children:
-            item.disabled = True
+        self.disable_buttons()
         await interaction.response.edit_message(content="✅ **Confirmation received. Propagating global ban...**", embed=None, view=self)
 
         try:
@@ -438,176 +337,159 @@ class ConfirmGlobalBanView(discord.ui.View):
 
     @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary)
     async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button):
-        for item in self.children:
-            item.disabled = True
+        self.disable_buttons()
         await interaction.response.edit_message(content="Global ban cancelled.", embed=None, view=self)
 
-class AlreadyBannedView(discord.ui.View):
+async def _ban_locally(bot, guild, user, reason) -> bool:
+    try:
+        await guild.fetch_ban(user)
+    except discord.NotFound:
+        delete_seconds = get_delete_days_for_guild(bot, guild) * 86400
+        await guild.ban(user, reason=truncate_audit_reason(reason), delete_message_seconds=delete_seconds)
+        return True
+    return False
+
+
+class AlreadyBannedView(ConfirmationView):
     def __init__(self, bot: 'AntiScamBot', author: discord.User, user_to_ban: discord.User, reason: str):
-        super().__init__(timeout=60.0)
+        super().__init__(author)
         self.bot = bot
-        self.author = author
         self.user_to_ban = user_to_ban
         self.reason = reason
 
-    async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        if interaction.user.id != self.author.id:
-            await interaction.response.send_message("You cannot interact with this confirmation.", ephemeral=True)
-            return False
-        return True
-
     @discord.ui.button(label="Ban Locally Anyway", style=discord.ButtonStyle.danger)
     async def ban_locally(self, interaction: discord.Interaction, button: discord.ui.Button):
-        for item in self.children:
-            item.disabled = True
+        self.disable_buttons()
         await interaction.response.edit_message(content="Applying local ban...", view=self)
 
+        if blocked := await federated_ban_block_reason(self.bot, self.user_to_ban, interaction.user):
+            await interaction.followup.send(f"❌ {blocked}", ephemeral=True)
+            return
+        reason = f"[Local Action] Banned by {interaction.user.name} via global-ban command. Original reason: {self.reason}"
         try:
-            # Check if the user is already banned in this specific server
-            await interaction.guild.fetch_ban(self.user_to_ban)
-            await interaction.followup.send("ℹ️ **Action Not Needed:** This user is already banned in this server.", ephemeral=True)
-        except discord.NotFound:
-            # User is not banned locally, so proceed with the ban
-            try:
-                local_reason = f"[Local Action] Banned by {interaction.user.name} via global-ban command. Original reason: {self.reason}"
-                delete_seconds = get_delete_days_for_guild(self.bot, interaction.guild) * 86400
-                await interaction.guild.ban(self.user_to_ban, reason=local_reason[:512], delete_message_seconds=delete_seconds)
-                await interaction.followup.send(f"✅ **Success!** {self.user_to_ban.name} has been banned from this server.", ephemeral=True)
-                logger.info(f"Moderator {interaction.user.name} applied a local-only ban to {self.user_to_ban.name} in {interaction.guild.name}.")
-            except Exception as e:
-                await interaction.followup.send("❌ **Error:** An unexpected error occurred while applying the local ban. Please check the logs.", ephemeral=True)
-                logger.error(f"Error during local-only ban for already-federated user: {e}", exc_info=True)
-        except Exception as e:
-            await interaction.followup.send("❌ **Error:** An unexpected error occurred while checking the local ban status. Please check the logs.", ephemeral=True)
-            logger.error(f"Error checking local ban status for already-federated user: {e}", exc_info=True)
+            applied = await _ban_locally(self.bot, interaction.guild, self.user_to_ban, reason)
+        except DISCORD_REQUEST_ERRORS:
+            logger.exception("Local ban failed for %s in %s", self.user_to_ban.id, interaction.guild.id)
+            await interaction.followup.send("❌ Could not apply the local ban. Check the logs.", ephemeral=True)
+            return
+        message = (f"✅ {self.user_to_ban.name} has been banned from this server." if applied
+                   else "ℹ️ This user is already banned in this server.")
+        await interaction.followup.send(message, ephemeral=True)
 
     @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary)
     async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button):
-        for item in self.children:
-            item.disabled = True
+        self.disable_buttons()
         await interaction.response.edit_message(content="Operation cancelled.", view=self)
 
-class ConfirmGlobalUnbanView(discord.ui.View):
+class ConfirmGlobalUnbanView(ConfirmationView):
     def __init__(self, bot: 'AntiScamBot', author: discord.User, user_to_unban: discord.User, reason: str):
-        super().__init__(timeout=60.0)
+        super().__init__(author)
         self.bot = bot
-        self.author = author
         self.user_to_unban = user_to_unban
         self.reason = reason
 
-    async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        if interaction.user.id != self.author.id:
-            await interaction.response.send_message("You cannot interact with this confirmation.", ephemeral=True)
-            return False
-        return True
-
     @discord.ui.button(label="Confirm Global Unban", style=discord.ButtonStyle.success)
     async def confirm(self, interaction: discord.Interaction, button: discord.ui.Button):
-        for item in self.children:
-            item.disabled = True
+        self.disable_buttons()
         await interaction.response.edit_message(content="✅ **Confirmation received. Propagating global unban...**", embed=None, view=self)
 
+        guild = interaction.guild
         try:
-            config = self.bot.config
-            origin_mod_channel_id = config.get("federation_notice_channels", {}).get(str(interaction.guild.id))
-            if origin_mod_channel_id and (origin_mod_channel := self.bot.get_channel(origin_mod_channel_id)):
-                confirm_embed = discord.Embed(
-                    title="✅ Proactive Global Unban Initiated",
-                    description="Unban was initiated from this server and has been broadcast to all federated servers.",
-                    color=discord.Color.green(),
-                    timestamp=datetime.now(timezone.utc)
-                )
-                if hasattr(self.user_to_unban, 'display_avatar') and self.user_to_unban.display_avatar:
-                    confirm_embed.set_author(name=f"{self.user_to_unban.name} (`{self.user_to_unban.id}`)", icon_url=self.user_to_unban.display_avatar.url)
-                else:
-                    confirm_embed.set_author(name=f"{self.user_to_unban.name} (`{self.user_to_unban.id}`)")
-                confirm_embed.add_field(name="Reason", value=f"```{self.reason}```", inline=False)
-                await origin_mod_channel.send(embed=confirm_embed)
-
-            await process_federated_unban(
-                self.bot,
-                origin_guild=interaction.guild,
-                user_to_unban=self.user_to_unban,
-                moderator=interaction.user,
-                reason=self.reason,
-                is_proactive_command=True
+            removed = await process_federated_unban(
+                self.bot, guild, self.user_to_unban, interaction.user, self.reason, is_proactive_command=True,
             )
-            await interaction.followup.send(f"✅ **Success!** The global unban for **{self.user_to_unban.name}** has been initiated.", ephemeral=True)
-            logger.info(f"Moderator {interaction.user.name} initiated a global unban for {self.user_to_unban.name} from {interaction.guild.name}.")
-        except Exception as e:
-            await interaction.followup.send("❌ **Error:** An unexpected error occurred during propagation. Please check the logs.", ephemeral=True)
-            logger.error(f"Error during global unban propagation: {e}", exc_info=True)
+        except Exception:
+            logger.exception("Could not start global unban for %s", self.user_to_unban.id)
+            await interaction.followup.send("❌ An unexpected error occurred during propagation. Check the logs.", ephemeral=True)
+            return
+
+        if not removed:
+            await interaction.followup.send("There is no master ban for this user.", ephemeral=True)
+            return
+        await interaction.followup.send(f"✅ Global unban for **{self.user_to_unban.name}** processed.", ephemeral=True)
+        channel_id = self.bot.config.get("federation_notice_channels", {}).get(str(guild.id))
+        if channel_id and (channel := self.bot.get_channel(channel_id)):
+            embed = discord.Embed(
+                title="✅ Proactive Global Unban Initiated", color=discord.Color.green(),
+                timestamp=datetime.now(timezone.utc),
+            )
+            user = self.user_to_unban
+            embed.set_author(name=f"{user.name} (`{user.id}`)", icon_url=user.display_avatar.url if user.display_avatar else None)
+            embed.add_field(name="Reason", value=f"```{self.reason[:1000]}```", inline=False)
+            try:
+                await channel.send(embed=embed)
+            except discord.HTTPException:
+                logger.exception("Could not send global unban notice to %s", guild.id)
 
     @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary)
     async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button):
-        for item in self.children:
-            item.disabled = True
+        self.disable_buttons()
         await interaction.response.edit_message(content="Global unban cancelled.", embed=None, view=self)
         
-class ConfirmScanView(discord.ui.View):
-    def __init__(self, author: discord.User):
-        super().__init__(timeout=60.0)
-        self.author = author
+class ConfirmRunView(ConfirmationView):
+    def __init__(self, author: discord.User, label: str, start_message: str):
+        super().__init__(author)
+        self.confirm.label = f"Confirm {label}"
+        self.cancel_message = f"{label} cancelled."
+        self.start_message = start_message
         self.value = None
 
-    async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        if interaction.user.id != self.author.id:
-            await interaction.response.send_message("You cannot interact with this confirmation.", ephemeral=True)
-            return False
-        return True
-    @discord.ui.button(label="Confirm Scan", style=discord.ButtonStyle.danger)
+    @discord.ui.button(label="Confirm", style=discord.ButtonStyle.danger)
     async def confirm(self, interaction: discord.Interaction, button: discord.ui.Button):
         self.value = True
-        self.stop()
-        for item in self.children:
-            item.disabled = True
-        await interaction.response.edit_message(content="✅ **Confirmation received. Starting scan...** See below for progress updates.", view=self)
+        self.disable_buttons()
+        await interaction.response.edit_message(content=self.start_message, view=self)
+
     @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary)
     async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button):
         self.value = False
-        self.stop()
-        for item in self.children:
-            item.disabled = True
-        await interaction.response.edit_message(content="Scan cancelled.", view=self)
+        self.disable_buttons()
+        await interaction.response.edit_message(content=self.cancel_message, view=self)
 
-class ConfirmRegexEditView(discord.ui.View):
-    def __init__(self, author: discord.User, index: int, new_pattern: str, is_global: bool):
-        super().__init__(timeout=60.0)
-        self.author = author
+
+class ConfirmRegexEditView(ConfirmationView):
+    def __init__(self, author, guild_id, index, original, pattern):
+        super().__init__(author)
+        self.guild_id = guild_id
         self.index = index
-        self.new_pattern = new_pattern
-        self.is_global = is_global
+        self.original = original
+        self.pattern = pattern
 
-    async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        if interaction.user.id != self.author.id:
-            await interaction.response.send_message("You cannot interact with this confirmation.", ephemeral=True)
-            return False
-        return True
+    @classmethod
+    async def prompt(cls, interaction, guild_id, index, pattern):
+        await interaction.response.defer(ephemeral=True)
+        original = await prepare_regex_edit(interaction, guild_id, index, pattern)
+        if original is None:
+            return
+        title = "Confirm Global Regex Edit" if guild_id is None else "Confirm Regex Edit"
+        embed = discord.Embed(title=title, color=discord.Color.orange())
+        embed.add_field(name="ID", value=f"`{index}`", inline=True)
+        embed.add_field(name="Old Pattern", value=f"`{original[:1022]}`", inline=False)
+        embed.add_field(name="New Pattern", value=f"`{pattern[:1022]}`", inline=False)
+        view = cls(interaction.user, guild_id, index, original, pattern)
+        await interaction.followup.send(embed=embed, view=view, ephemeral=True)
 
     @discord.ui.button(label="Confirm Edit", style=discord.ButtonStyle.danger)
     async def confirm(self, interaction: discord.Interaction, button: discord.ui.Button):
-        for item in self.children:
-            item.disabled = True
-        await interaction.response.edit_message(content="✅ **Confirmation received. Updating regex...**", view=self)
-        await edit_regex_by_id(interaction, self.index, self.new_pattern, is_global=self.is_global)
+        self.disable_buttons()
+        await interaction.response.edit_message(content="✅ Updating regex...", view=self)
+        await edit_regex_by_id(interaction, self.guild_id, self.index, self.original, self.pattern)
 
     @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary)
     async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button):
-        for item in self.children:
-            item.disabled = True
+        self.disable_buttons()
         await interaction.response.edit_message(content="Regex edit cancelled.", view=self)
 
-class OnboardView(discord.ui.View):
+
+class OnboardView(ConfirmationView):
+    denied_message = "You did not initiate this onboarding."
+
     def __init__(self, bot: 'AntiScamBot', author: discord.User):
-        super().__init__(timeout=300.0)
+        super().__init__(author, timeout=300)
         self.bot = bot
-        self.author = author
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        if interaction.user.id != self.author.id:
-            await interaction.response.send_message("You did not initiate this onboarding.", ephemeral=True)
-            return False
-        return await check_moderator(interaction)
+        return await super().interaction_check(interaction) and await check_moderator(interaction)
 
     @discord.ui.button(label="Begin / Resume Onboarding", style=discord.ButtonStyle.danger)
     async def begin_onboarding(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -625,8 +507,7 @@ class OnboardView(discord.ui.View):
             if guild.id in status["synced_guild_ids"]:
                 await interaction.followup.send("This server has already completed onboarding.", ephemeral=True)
                 return
-            for item in self.children:
-                item.disabled = True
+            self.disable_buttons()
             await interaction.message.edit(view=self)
             # A regular message can be updated after the interaction token expires.
             progress = await interaction.channel.send("⏳ Preparing historical ban sync...")
@@ -666,8 +547,7 @@ class OnboardView(discord.ui.View):
 
     @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary)
     async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button):
-        for item in self.children:
-            item.disabled = True
+        self.disable_buttons()
         await interaction.response.edit_message(content="Onboarding cancelled.", view=self, embed=None)
 
 
@@ -709,28 +589,29 @@ class PaginatorView(discord.ui.View):
 
 def _embed_text_pages(text):
     pages = []
-    while text:
-        end = min(len(text), 3800)
-        if end < len(text):
-            end = text.rfind("\n", 0, end) + 1 or end
-        pages.append(text[:end])
-        text = text[end:]
+    start = 0
+    while start < len(text):
+        end = min(len(text), start + 3800)
+        if end < len(text) and (newline := text.rfind("\n", start, end)) != -1:
+            end = newline + 1
+        pages.append(text[start:end])
+        start = end
     return pages
 
 
 def _lookup_record(user_id, data, *, snippet=False):
-    fields = [("Username", data.get("username") or "N/A", 80),
-              ("User ID", str(user_id), 64),
-              ("Origin", data.get("origin_guild_name") or "N/A", 80),
-              ("Reason", data.get("reason") or "N/A", 450)]
+    fields = [
+        ("Username", data.get("username") or "N/A", 80),
+        ("User ID", f"`{user_id}`", 64),
+        ("Origin", data.get("origin_guild_name") or "N/A", 80),
+        ("Reason", data.get("reason") or "N/A", 450),
+    ]
     lines = []
     for label, value, limit in fields:
-        value = str(value)
-        if snippet and len(value) > limit:
-            value = value[:limit - 1] + "…"
-        if label == "User ID":
-            value = f"`{value}`"
-        lines.append(f"**{label}:** {value}")
+        text = str(value)
+        if snippet and len(text) > limit:
+            text = text[:limit - 1] + "…"
+        lines.append(f"**{label}:** {text}")
     return "\n".join(lines)
 
 
@@ -752,7 +633,7 @@ class LookupPaginatorView(PaginatorView):
         self.items_per_page = 5
 
     async def create_embed(self):
-        exact_id = self.query.isdigit()
+        exact_id = data_manager.parse_user_id(self.query) is not None
         self.results, total = await data_manager.db_search_bans(
             self.query, limit=self.items_per_page, offset=0 if exact_id else self.current_page * self.items_per_page)
         if exact_id and self.results:
@@ -788,7 +669,6 @@ class AnnouncementModal(discord.ui.Modal, title="New System Announcement"):
     async def on_submit(self, interaction: discord.Interaction):
         await interaction.response.defer(ephemeral=True, thinking=True)
 
-        # 1. Prepare the embed that will be sent to everyone
         announcement_embed = discord.Embed(
             title="📢 System Announcement",
             description=self.announcement_text.value,
@@ -797,31 +677,25 @@ class AnnouncementModal(discord.ui.Modal, title="New System Announcement"):
         )
         announcement_embed.set_footer(text=f"A message from the {self.bot.user.name} maintainer.")
 
-        # 2. Iterate and send
         success_guilds = []
         failed_guilds = []
-        
-        federated_guild_ids = self.bot.config.get("federated_guild_ids", [])
-        for guild_id in federated_guild_ids:
+        config = self.bot.config
+        for guild_id in dict.fromkeys(config.get("federated_guild_ids", [])):
             guild = self.bot.get_guild(guild_id)
             if not guild:
                 failed_guilds.append(f"`{guild_id}` (Not Found)")
                 continue
 
-            # Get a unique set of channel IDs to avoid double-sending
-            channel_ids = set()
-            alert_channel_id = self.bot.config.get("action_alert_channels", {}).get(str(guild.id))
-            notice_channel_id = self.bot.config.get("federation_notice_channels", {}).get(str(guild.id))
-            if alert_channel_id:
-                channel_ids.add(alert_channel_id)
-            if notice_channel_id:
-                channel_ids.add(notice_channel_id)
+            channel_ids = {
+                channel_id for key in ("action_alert_channels", "federation_notice_channels")
+                if (channel_id := config.get(key, {}).get(str(guild_id)))
+            }
 
             if not channel_ids:
                 failed_guilds.append(f"{guild.name} (No channels configured)")
                 continue
 
-            sent_successfully = False
+            sent = 0
             for channel_id in channel_ids:
                 channel = guild.get_channel(channel_id)
                 if not channel:
@@ -830,261 +704,143 @@ class AnnouncementModal(discord.ui.Modal, title="New System Announcement"):
                 
                 try:
                     await channel.send(embed=announcement_embed)
-                    sent_successfully = True
-                except discord.Forbidden:
-                    logger.error(f"Announcement: Missing permissions to send to #{channel.name} in {guild.name}.")
-                except Exception as e:
-                    logger.error(f"Announcement: Failed to send to #{channel.name} in {guild.name}: {e}")
+                    sent += 1
+                except Exception:
+                    logger.exception("Announcement could not be sent to channel %s in %s", channel_id, guild.id)
             
-            if sent_successfully:
+            if sent == len(channel_ids):
                 success_guilds.append(guild.name)
             else:
-                failed_guilds.append(f"{guild.name} (All sends failed)")
+                failed_guilds.append(f"{guild.name} ({sent}/{len(channel_ids)} sent)")
 
-        # 3. Send the final report back to the owner
         report_embed = discord.Embed(
             title="Announcement Broadcast Report",
             color=discord.Color.green() if not failed_guilds else discord.Color.orange()
         )
         if success_guilds:
-            report_embed.add_field(name="✅ Successfully Sent To", value="\n".join(success_guilds), inline=False)
+            report_embed.add_field(name="✅ Successfully Sent To",
+                                   value=truncate_audit_reason("\n".join(success_guilds), 1024), inline=False)
         if failed_guilds:
-            report_embed.add_field(name="❌ Failed or Partially Failed For", value="\n".join(failed_guilds), inline=False)
+            report_embed.add_field(name="❌ Failed or Partially Failed For",
+                                   value=truncate_audit_reason("\n".join(failed_guilds), 1024), inline=False)
         
         await interaction.followup.send(embed=report_embed, ephemeral=True)
 
-class ConfirmMassBanView(discord.ui.View):
+class ConfirmMassBanView(ConfirmationView):
     def __init__(self, bot: 'AntiScamBot', author: discord.User, target_ids: list[int], reason: str):
-        super().__init__(timeout=120.0)
+        super().__init__(author, timeout=120)
         self.bot = bot
-        self.author = author
         self.target_ids = target_ids
         self.reason = reason
-
-    async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        if interaction.user.id != self.author.id:
-            await interaction.response.send_message("You cannot interact with this confirmation.", ephemeral=True)
-            return False
-        return True
 
     @discord.ui.button(label="Confirm Mass Ban", style=discord.ButtonStyle.danger)
     async def confirm(self, interaction: discord.Interaction, button: discord.ui.Button):
-        # Local imports
-        from utils.federation_handler import process_federated_ban
-        
-        for item in self.children:
-            item.disabled = True
+        self.disable_buttons()
         await interaction.response.edit_message(content=f"⏳ **Processing {len(self.target_ids)} bans...**", view=self, embed=None)
 
-        success_count = 0
-        local_catchup_count = 0 
-        already_banned_count = 0
-        fail_count = 0
-        failed_ids = []
-
-        detailed_reason_field = {"name": "Mass Ban Reason", "value": f"```{self.reason}```"}
-
-        for uid in self.target_ids:
+        guild = interaction.guild
+        completed = caught_up = already_banned = 0
+        failed = []
+        detail = {"name": "Mass Ban Reason", "value": f"```{self.reason[:1000]}```"}
+        for user_id in self.target_ids:
             try:
-                # Create user object wrapper
-                user_to_ban = discord.Object(id=uid)
                 try:
-                    real_user = await self.bot.fetch_user(uid)
-                    user_to_ban = real_user
+                    target = await self.bot.fetch_user(user_id)
                 except discord.NotFound:
-                    user_to_ban.name = f"ID: {uid}"
-
-                # Check 1: Is user on the Master List?
-                existing_ban = await data_manager.db_get_ban(uid)
-
-                if existing_ban:
-                    # Check 2: Are they banned LOCALLY?
-                    try:
-                        await interaction.guild.fetch_ban(user_to_ban)
-                        # Result: On List AND Banned Locally. Truly skip.
-                        already_banned_count += 1
+                    target = discord.Object(id=user_id)
+                    target.name = f"ID: {user_id}"
+                record = await data_manager.db_get_ban(user_id)
+                if record:
+                    if blocked := await federated_ban_block_reason(self.bot, target, self.author):
+                        failed.append(f"{user_id}: {blocked}")
                         continue
-                    except discord.NotFound:
-                        # Result: On List, but NOT Banned Locally.
-                        # Action: Apply Local Ban (Catch-up) with Rate Limit Retry.
-                                                
-                        # --- START RETRY LOOP ---
-                        for attempt in range(3):
-                            try:
-                                local_reason = f"[Local Action] Mass Ban Catch-up. Federated reason: {existing_ban.get('reason', 'N/A')}"
-                                delete_seconds = get_delete_days_for_guild(self.bot, interaction.guild) * 86400
-                                await interaction.guild.ban(user_to_ban, reason=local_reason[:512], delete_message_seconds=delete_seconds)
-                                
-                                local_catchup_count += 1
-                                break # Success! Exit retry loop.
-                                
-                            except discord.HTTPException as e:
-                                # Error Code 30035: Max number of bans for non-guild members exceeded
-                                if e.code == 30035:
-                                    if attempt < 2:
-                                        logger.warning(f"Hit Non-Member Ban Limit for {uid}. Cooling down for 30s...")
-                                        await asyncio.sleep(30)
-                                        continue
-                                    else:
-                                        logger.error(f"Mass Ban Local Catch-up failed for {uid} after retries: {e}")
-                                        fail_count += 1
-                                        failed_ids.append(f"{uid} (Rate Limited)")
-                                        break
-                                else:
-                                    logger.error(f"Mass Ban Local Catch-up failed for {uid}: {e}")
-                                    fail_count += 1
-                                    failed_ids.append(f"{uid} (Error {e.code})")
-                                    break
-                            except Exception as e:
-                                logger.error(f"Mass Ban Local Catch-up failed for {uid}: {e}")
-                                fail_count += 1
-                                failed_ids.append(f"{uid} (Error)")
-                                break
-                        # --- END RETRY LOOP ---
-                        
-                        # Whether success or fail, we are done with this user (since they are already federated)
-                        continue
-
-                # If we get here, the user is NOT on the master list. Proceed with full Global Ban.
+                    reason = f"[Local Action] Mass Ban Catch-up. Federated reason: {record.get('reason') or 'N/A'}"
+                    if await _ban_locally(self.bot, guild, target, reason):
+                        caught_up += 1
+                    else:
+                        already_banned += 1
+                    continue
                 result = await process_federated_ban(
-                    bot=self.bot,
-                    origin_guild=interaction.guild,
-                    user_to_ban=user_to_ban,
-                    moderator=self.author,
-                    reason=self.reason,
-                    detailed_reason_field=detailed_reason_field,
-                    is_proactive_command=True 
+                    self.bot, guild, target, self.author, self.reason, detail, is_proactive_command=True,
                 )
-                if result.complete:
-                    success_count += 1
-                else:
-                    fail_count += 1
-                    failed_ids.append(f"{uid}: {result.summary()}")
-                
-                if (success_count + local_catchup_count) % 10 == 0:
-                    await asyncio.sleep(1)
+            except discord.HTTPException as error:
+                logger.exception("Mass ban failed for %s", user_id)
+                failed.append(f"{user_id} (Discord error {error.code})")
+                continue
+            except Exception:
+                logger.exception("Mass ban failed for %s", user_id)
+                failed.append(str(user_id))
+                continue
+            if result.complete:
+                completed += 1
+            else:
+                failed.append(f"{user_id}: {result.summary()}")
 
-            except Exception as e:
-                logger.error(f"Mass Ban failed for ID {uid}: {e}")
-                fail_count += 1
-                failed_ids.append(str(uid))
+        embed = discord.Embed(title="🛡️ Mass Ban Complete", color=discord.Color.dark_red(), timestamp=datetime.now(timezone.utc))
+        embed.add_field(name="Global Bans Completed", value=f"**{completed}**", inline=True)
+        if caught_up:
+            embed.add_field(name="Local Catch-up Bans", value=f"**{caught_up}**", inline=True)
+        embed.add_field(name="Already Banned", value=f"**{already_banned}**", inline=True)
+        embed.add_field(name="Failed", value=f"**{len(failed)}**", inline=True)
+        embed.add_field(name="Reason", value=f"```{self.reason[:1000]}```", inline=False)
+        if failed:
+            details = truncate_audit_reason(", ".join(failed), 1000)
+            embed.add_field(name="Failed IDs", value=f"```\n{details}\n```", inline=False)
 
-        # 4. Generate Final Report
-        report_embed = discord.Embed(
-            title="🛡️ Mass Ban Complete",
-            color=discord.Color.dark_red(),
-            timestamp=datetime.now(timezone.utc)
-        )
-        report_embed.add_field(name="Global Bans Completed", value=f"**{success_count}**", inline=True)
-        
-        if local_catchup_count > 0:
-            report_embed.add_field(name="Local Catch-up Bans", value=f"**{local_catchup_count}**", inline=True)
-        
-        report_embed.add_field(name="Already Banned", value=f"**{already_banned_count}**", inline=True)
-        report_embed.add_field(name="Failed", value=f"**{fail_count}**", inline=True)
-        report_embed.add_field(name="Reason", value=f"```{self.reason}```", inline=False)
-
-        if failed_ids:
-            failed_str = ", ".join(failed_ids)
-            if len(failed_str) > 1000:
-                failed_str = failed_str[:1000] + "... (truncated)"
-            report_embed.add_field(name="Failed IDs", value=f"```\n{failed_str}\n```", inline=False)
-
-        await interaction.followup.send(embed=report_embed, ephemeral=True)
-        
-        log_channel_id = self.bot.config.get("federation_notice_channels", {}).get(str(interaction.guild.id))
-        if log_channel_id and (log_channel := self.bot.get_channel(log_channel_id)):
-            await log_channel.send(embed=report_embed)
+        await interaction.followup.send(embed=embed, ephemeral=True)
+        channel_id = self.bot.config.get("federation_notice_channels", {}).get(str(guild.id))
+        if channel_id and (channel := self.bot.get_channel(channel_id)):
+            await channel.send(embed=embed)
 
     @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary)
     async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button):
-        for item in self.children:
-            item.disabled = True
+        self.disable_buttons()
         await interaction.response.edit_message(content="Mass ban cancelled.", embed=None, view=self)
 
-class ConfirmMassKickView(discord.ui.View):
+class ConfirmMassKickView(ConfirmationView):
     def __init__(self, bot: 'AntiScamBot', author: discord.User, target_ids: list[int], reason: str):
-        super().__init__(timeout=120.0)
+        super().__init__(author, timeout=120)
         self.bot = bot
-        self.author = author
         self.target_ids = target_ids
         self.reason = reason
 
-    async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        if interaction.user.id != self.author.id:
-            await interaction.response.send_message("You cannot interact with this confirmation.", ephemeral=True)
-            return False
-        return True
-
     @discord.ui.button(label="Confirm Mass Kick", style=discord.ButtonStyle.danger)
     async def confirm(self, interaction: discord.Interaction, button: discord.ui.Button):
-        for item in self.children:
-            item.disabled = True
+        self.disable_buttons()
         await interaction.response.edit_message(content=f"⏳ **Processing {len(self.target_ids)} kicks...**", view=self, embed=None)
 
         guild = interaction.guild
-        success_count = 0
-        fail_count = 0
-        not_found_count = 0
-        failed_ids = []
-
-        kick_reason = f"[Mass Kick] By {self.author.name}: {self.reason}"
-
-        for i, uid in enumerate(self.target_ids):
-            # Attempt to fetch member from the guild
-            member = guild.get_member(uid)
-            if not member:
-                try:
-                    member = await guild.fetch_member(uid)
-                except discord.NotFound:
-                    not_found_count += 1
-                    continue
-                except discord.HTTPException:
-                    fail_count += 1
-                    failed_ids.append(f"{uid} (Fetch Error)")
-                    continue
-
+        kicked = absent = 0
+        failed = []
+        reason = truncate_audit_reason(f"[Mass Kick] By {self.author.name}: {self.reason}")
+        for user_id in self.target_ids:
             try:
-                await member.kick(reason=kick_reason)
-                success_count += 1
+                await guild.kick(discord.Object(id=user_id), reason=reason)
+            except discord.NotFound:
+                absent += 1
             except discord.Forbidden:
-                fail_count += 1
-                failed_ids.append(f"{uid} (Missing Permissions)")
-            except Exception as e:
-                fail_count += 1
-                failed_ids.append(str(uid))
-                logger.error(f"Failed to kick {uid} in {guild.name}: {e}")
+                failed.append(f"{user_id} (Missing Permissions)")
+            except DISCORD_REQUEST_ERRORS:
+                logger.exception("Could not kick %s in %s", user_id, guild.id)
+                failed.append(str(user_id))
+            else:
+                kicked += 1
 
-            # Rate limit protection
-            if i % 10 == 0:
-                await asyncio.sleep(1)
+        embed = discord.Embed(title="👢 Mass Kick Complete", color=discord.Color.orange(), timestamp=datetime.now(timezone.utc))
+        embed.add_field(name="Successfully Kicked", value=f"**{kicked}**", inline=True)
+        embed.add_field(name="Not In Server", value=f"**{absent}**", inline=True)
+        embed.add_field(name="Failed", value=f"**{len(failed)}**", inline=True)
+        embed.add_field(name="Reason", value=f"```{self.reason[:1000]}```", inline=False)
+        if failed:
+            details = truncate_audit_reason("\n".join(failed), 1000)
+            embed.add_field(name="Failed Details", value=f"```\n{details}\n```", inline=False)
 
-        # Report Generation
-        report_embed = discord.Embed(
-            title="👢 Mass Kick Complete",
-            color=discord.Color.orange(),
-            timestamp=datetime.now(timezone.utc)
-        )
-        report_embed.add_field(name="Successfully Kicked", value=f"**{success_count}**", inline=True)
-        report_embed.add_field(name="Not In Server", value=f"**{not_found_count}**", inline=True)
-        report_embed.add_field(name="Failed", value=f"**{fail_count}**", inline=True)
-        report_embed.add_field(name="Reason", value=f"```{self.reason}```", inline=False)
-
-        if failed_ids:
-            failed_str = "\n".join(failed_ids)
-            if len(failed_str) > 1000:
-                failed_str = failed_str[:1000] + "... (truncated)"
-            report_embed.add_field(name="Failed Details", value=f"```\n{failed_str}\n```", inline=False)
-
-        await interaction.followup.send(embed=report_embed, ephemeral=True)
-
-        # Send summary to local log channel
-        log_channel_id = self.bot.config.get("action_alert_channels", {}).get(str(guild.id))
-        if log_channel_id and (log_channel := guild.get_channel(log_channel_id)):
-            await log_channel.send(embed=report_embed)
+        await interaction.followup.send(embed=embed, ephemeral=True)
+        channel_id = self.bot.config.get("action_alert_channels", {}).get(str(guild.id))
+        if channel_id and (channel := guild.get_channel(channel_id)):
+            await channel.send(embed=embed)
 
     @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary)
     async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button):
-        for item in self.children:
-            item.disabled = True
+        self.disable_buttons()
         await interaction.response.edit_message(content="Mass kick cancelled.", embed=None, view=self)

@@ -52,7 +52,7 @@ async def check_moderator(interaction: discord.Interaction) -> bool:
 def has_mod_role():
     return discord.app_commands.check(check_moderator)
 
-async def is_federated_moderator(bot: 'AntiScamBot', user_id_to_check: int, *, strict: bool = False) -> bool:
+async def is_federated_moderator(bot: 'AntiScamBot', user_id_to_check: int) -> bool:
     """Checks if a user ID belongs to a moderator in ANY federated server concurrently."""
     config = bot.config
     
@@ -73,16 +73,12 @@ async def is_federated_moderator(bot: 'AntiScamBot', user_id_to_check: int, *, s
         
         try:
             member = await asyncio.wait_for(guild.fetch_member(user_id_to_check), timeout=10)
-            if not member:
-                return False
             return any(role.id in all_mod_roles for role in member.roles)
         except discord.NotFound:
             return False
         except Exception as e:
             logger.warning(f"Could not fetch member {user_id_to_check} in guild {guild.name} for is_federated_moderator check: {e}")
-            if strict:
-                raise
-            return False
+            raise
 
     tasks = [
         asyncio.create_task(check_guild(guild_id))
@@ -109,13 +105,13 @@ async def federated_ban_block_reason(bot: 'AntiScamBot', user, moderator) -> str
     if user.id == getattr(getattr(bot, "user", None), "id", None) or getattr(user, "bot", False):
         return "Bot accounts cannot be targeted."
     owner_id = bot.config.get("bot_owner_id") or getattr(bot, "owner_id", None)
-    if owner_id and user.id == owner_id:
+    if user.id == owner_id:
         return "The bot owner cannot be targeted."
     import data_manager
     if data_manager.is_user_whitelisted(user.id, bot.config):
         return "User is on the global whitelist."
     try:
-        if await is_federated_moderator(bot, user.id, strict=True):
+        if await is_federated_moderator(bot, user.id):
             return "Federated moderators cannot be targeted."
     except Exception:
         return "Could not verify protected moderator status. Try again when all servers are accessible."

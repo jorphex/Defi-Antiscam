@@ -2,12 +2,13 @@
 
 import discord
 from discord.ext import commands
-import os
 import asyncio
 import config
 import data_manager
 
-# --- BOT CLASS ---
+EXTENSIONS = ("cogs.event_listeners", "cogs.background_tasks", "cogs.mod_commands", "cogs.owner_commands")
+
+
 class AntiScamBot(commands.Bot):
     def __init__(self, *, intents: discord.Intents):
         super().__init__(command_prefix="~`!", intents=intents)
@@ -46,19 +47,15 @@ class AntiScamBot(commands.Bot):
     async def setup_hook(self):
         """This is called once when the bot is setting up, before it logs in."""
         
-        # <<< START OF FIX: Initialize the Database >>>
         await data_manager.init_db()
         config.logger.info("Database initialized successfully.")
-        # <<< END OF FIX >>>
 
-        for filename in os.listdir(config.COGS_DIR):
-            if filename.endswith('.py'):
-                try:
-                    # The [:-3] removes the '.py' from the file name
-                    await self.load_extension(f'cogs.{filename[:-3]}')
-                    config.logger.info(f"Loaded cog: {filename}")
-                except Exception as e:
-                    config.logger.error(f"Failed to load cog {filename}: {e}", exc_info=True)
+        for extension in EXTENSIONS:
+            try:
+                await self.load_extension(extension)
+                config.logger.info("Loaded extension %s", extension)
+            except commands.ExtensionError:
+                config.logger.exception("Failed to load extension %s", extension)
         
         try:
             synced = await self.tree.sync()

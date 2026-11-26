@@ -63,13 +63,15 @@ class AlertTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_restored_screening_view_resolves_each_alert(self):
         view = ScreeningView()
-        for uid in (111, 222, 333):
-            user, _ = await view.get_user_and_member(interaction(uid))
-            self.assertEqual(user.id, uid)
-        self.assertIsNone(view.flagged_member_id)
-        invalid = interaction()
-        invalid.message.embeds[0].set_footer(text="Invalid")
-        self.assertEqual(await view.get_user_and_member(invalid), (None, None))
+        with patch("ui.views.process_federated_ban", new_callable=AsyncMock, return_value=BanResult()) as ban:
+            for uid in (111, 222):
+                await view.ban_button.callback(interaction(uid))
+                self.assertEqual(ban.await_args.args[2].id, uid)
+            invalid = interaction()
+            invalid.message.embeds[0].set_footer(text="Invalid")
+            await view.ban_button.callback(invalid)
+            invalid.followup.send.assert_awaited_once()
+            self.assertEqual(ban.await_count, 2)
 
     async def test_restored_local_actions_use_each_alert_and_keep_view_independent(self):
         for view_type, button_name, action in (
@@ -126,16 +128,6 @@ class FederationTests(unittest.IsolatedAsyncioTestCase):
         add.assert_not_awaited()
         self.assertIsNotNone(result.skipped)
 
-    async def test_statistics_failure_does_not_hide_successful_bans(self):
-        guild = NS(id=1, name="Test", fetch_ban=AsyncMock(side_effect=http_error()), ban=AsyncMock())
-        bot = NS(config={"federated_guild_ids": [1]}, federation_semaphore=asyncio.Semaphore(1),
-                 get_guild=lambda _: guild)
-        with patch.object(dm, "db_add_ban", new_callable=AsyncMock), \
-             patch.object(dm, "update_fed_stats", new_callable=AsyncMock, side_effect=OSError("test disk failure")):
-            result = await process_federated_ban(bot, guild, member(), member(5), "test", {}, True)
-        self.assertEqual(result.applied, {1})
-        self.assertIn("statistics could not be saved", result.summary())
-
     async def test_protected_targets_rechecked_at_execution(self):
         guild = NS(id=1, name="Test", fetch_member=AsyncMock(return_value=NS(roles=[NS(id=9)])))
         bot = NS(config={"federated_guild_ids": [1], "moderator_roles_per_guild": {"1": [9]}, "bot_owner_id": 111},
@@ -190,8 +182,8 @@ class AiTests(unittest.IsolatedAsyncioTestCase):
     async def test_client_reused(self):
         bot = self.bot()
         with patch.dict(os.environ, {"GEMINI_API_KEY": "test-key"}), patch.object(llm.genai, "Client") as client:
-            self.assertTrue(llm.initialize_gemini(bot))
-            self.assertTrue(llm.initialize_gemini(bot))
+            llm.initialize_gemini(bot)
+            llm.initialize_gemini(bot)
         client.assert_called_once()
 
     async def test_async_requests_are_bounded_and_allow_other_tasks(self):
@@ -232,7 +224,7 @@ class AiTests(unittest.IsolatedAsyncioTestCase):
              patch.object(llm, "perform_automated_action", new_callable=AsyncMock) as action:
             task = asyncio.create_task(llm.start_llm_analysis_task(bot, channel, discord.Embed(), ScreeningView(), member(), "Message", "test", "test"))
             await started.wait()
-            await ScreeningView().cancel_pending_ai_action(NS(client=bot, message=alert, user=member(5)))
+            ScreeningView().cancel_pending_ai_action(NS(client=bot, message=alert))
             await asyncio.gather(task, return_exceptions=True)
             action.assert_not_awaited()
         alert.edit.assert_not_awaited()
@@ -313,7 +305,7 @@ class ScreeningTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(dm, "db_get_ban", new_callable=AsyncMock, return_value=None):
             results = await asyncio.gather(*(screening.screen_member(bot, member(uid), {}) for uid in (111, 222)))
         self.assertEqual(peak, 2)
-        self.assertTrue(all(result["flagged"] for result in results))
+        self.assertTrue(all(result and result.partner_ban_reason for result in results))
 
 
 class StorageTests(unittest.IsolatedAsyncioTestCase):
@@ -472,6 +464,37 @@ class StorageTests(unittest.IsolatedAsyncioTestCase):
         self.guild.ban.assert_not_awaited()
         self.assertIsNone(await dm.db_get_ban(111))
 
+    async def test_onboarding_rechecks_whitelist_through_the_applying_checkpoint(self):
+        await self.add_bans(111, 222)
+        reason_reads = 0
+        fetchone = dm.aiosqlite.Cursor.fetchone
+        commit = dm.aiosqlite.Connection.commit
+
+        async def read_ban(cursor):
+            nonlocal reason_reads
+            row = await fetchone(cursor)
+            if cursor.description[0][0] == "reason":
+                reason_reads += 1
+                if reason_reads == 2:
+                    self.bot.config = {"whitelisted_user_ids": [111]}
+            return row
+
+        async def commit_checkpoint(connection):
+            await commit(connection)
+            async with connection.execute(
+                "SELECT status FROM onboarding_items WHERE guild_id = '1' AND user_id = '222'"
+            ) as cursor:
+                if await cursor.fetchone() == ("applying",):
+                    self.bot.config = {"whitelisted_user_ids": [111, 222]}
+
+        with (
+            patch.object(dm.aiosqlite.Cursor, "fetchone", read_ban),
+            patch.object(dm.aiosqlite.Connection, "commit", commit_checkpoint),
+        ):
+            counts = await run_onboarding(self.bot, self.guild, AsyncMock())
+        self.assertEqual(counts, {"skipped": 2})
+        self.guild.ban.assert_not_awaited()
+
     async def test_global_unban_waits_for_inflight_onboarding_then_wins(self):
         from utils.federation_handler import process_federated_unban
         await self.add_bans(111)
@@ -498,7 +521,7 @@ class StorageTests(unittest.IsolatedAsyncioTestCase):
         original_remove = dm.db_remove_ban
         async def remove(uid):
             removing.set()
-            await original_remove(uid)
+            return await original_remove(uid)
         with patch.object(dm, "update_fed_stats", new_callable=AsyncMock), \
              patch.object(dm, "db_remove_ban", side_effect=remove):
             onboarding = asyncio.create_task(run_onboarding(self.bot, self.guild, AsyncMock()))

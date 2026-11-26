@@ -27,20 +27,22 @@ class AnalysisResult(BaseModel):
 # --- Gemini Client ---
 LLM_TIMEOUT_SECONDS = 30
 
-def initialize_gemini(bot):
-    """Initializes the Gemini client using the API key from environment variables."""
+def initialize_gemini(bot) -> None:
     if bot.llm_client is not None:
-        return True
+        return
     api_key = os.getenv("GEMINI_API_KEY")
     if not api_key:
         logger.warning("GEMINI_API_KEY not found in environment variables. LLM features will be disabled.")
-        return False
+        return
     try:
         bot.llm_client = genai.Client(api_key=api_key, http_options=types.HttpOptions(timeout=25000))
-        return True
     except Exception:
         logger.exception("Could not initialize Gemini; manual review remains available")
-        return False
+
+
+def get_llm_settings(bot, guild_id: int) -> dict:
+    settings = bot.config.get("llm_settings", {})
+    return settings.get("per_guild_settings", {}).get(str(guild_id), settings.get("defaults", {}))
 
 async def get_llm_verdict(bot: 'AntiScamBot', member: discord.Member, content_type: str, content: str, trigger: str) -> Optional[AnalysisResult]:
     """
@@ -79,110 +81,52 @@ async def get_llm_verdict(bot: 'AntiScamBot', member: discord.Member, content_ty
         # Includes queue time: overloaded requests fall back to the already-visible manual alert.
         response = await asyncio.wait_for(request(), timeout=LLM_TIMEOUT_SECONDS)
 
-        if response.parsed:
-            logger.info(f"Gemini analysis for {member.name} completed. Verdict: {response.parsed.verdict}")
-            return response.parsed
-        else:
-            logger.error(f"Gemini analysis for {member.name} failed to parse. Raw text: {response.text}")
-            return None
+        verdict = response.parsed
+        if verdict is None:
+            logger.warning("Gemini returned no parsed verdict for %s", member.id)
+        return verdict
 
     except Exception as e:
         logger.error(f"An error occurred during Gemini API call for {member.name}: {e}", exc_info=True)
         return None
 
-async def perform_automated_action(bot: 'AntiScamBot', alert_message: discord.Message, flagged_member_id: int, verdict_result: AnalysisResult, llm_config: dict):
-    """
-    Performs the automated action (ban or ignore) after the delay.
-    """
-    from ui.views import ScreeningView
+async def perform_automated_action(bot, alert, member_id, verdict, settings):
+    from ui.views import ScreeningView, set_alert_status
     from utils.federation_handler import process_federated_ban
-    
-    guild = alert_message.guild
-    try:
-        await alert_message.channel.fetch_message(alert_message.id)
-    except discord.NotFound:
-        logger.info(f"Automated action for {flagged_member_id} cancelled: Alert message was deleted by a moderator.")
+
+    alert = await alert.channel.fetch_message(alert.id)
+    guild = alert.guild
+    member = guild.get_member(member_id)
+    embed = alert.embeds[0]
+    if member is None:
+        set_alert_status(embed, "⚪ User Left Server")
+        await alert.edit(embed=embed, view=None)
+        return
+    if not member.is_timed_out():
         return
 
-    member = guild.get_member(flagged_member_id)
-    if not member:
-        logger.info(f"Automated action for {flagged_member_id} cancelled: User has left the server.")
-        embed = alert_message.embeds[0]
-        for i, field in enumerate(embed.fields):
-            if field.name == "Status":
-                embed.set_field_at(i, name="Status", value="⚪ User Left Server", inline=True)
-                break
-        await alert_message.edit(embed=embed, view=None)
-        return
+    if verdict.verdict == Verdict.MALICIOUS:
+        reason = f"Banned based on AI analysis. Reason: {verdict.reason}"
+        result = await process_federated_ban(
+            bot, guild, member, bot.user,
+            f"[Automated Action] {reason} | AlertID:{alert.id}",
+            {"name": "AI Analysis Result", "value": f"```{reason}```"},
+        )
+        view = ScreeningView.with_status(
+            embed, result.summary(), discord.Color.dark_red(),
+            "banned" if result.banned_in(guild.id) else "initial",
+        )
+        await alert.edit(embed=embed, view=view)
+    elif verdict.verdict == Verdict.SAFE:
+        await member.timeout(None, reason="[Automated Action] Flag resolved as safe by AI analysis.")
+        if settings.get("assign_role_on_safe") and (role_id := settings.get("safe_role_id")):
+            if role := guild.get_role(role_id):
+                await member.add_roles(role, reason="[Automated Action] User verified as safe.")
+            else:
+                logger.warning("Could not find safe role %s in %s", role_id, guild.id)
+        await alert.delete()
 
-    if member.timed_out_until is None:
-        logger.info(f"Automated action for {flagged_member_id} cancelled: User is no longer timed out.")
-        return
 
-    if verdict_result.verdict == Verdict.MALICIOUS:
-        try:
-            moderator = bot.user 
-            public_reason = f"Banned based on AI analysis. Reason: {verdict_result.reason}"
-            audit_log_reason = f"[Automated Action] {public_reason} | AlertID:{alert_message.id}"
-            detailed_reason_field = {"name": "AI Analysis Result", "value": f"```{public_reason}```"}
-            logger.info(f"AI verdict is MALICIOUS. Calling the global ban handler for {member.name}.")
-            
-            result = await process_federated_ban(
-                bot=bot,
-                origin_guild=guild,
-                user_to_ban=member,
-                moderator=moderator,
-                reason=audit_log_reason,
-                detailed_reason_field=detailed_reason_field
-            )
-            
-            logger.info(f"AUTOMATED GLOBAL BAN of {member.name} from {guild.name} has been processed.")
-            
-            embed = alert_message.embeds[0]
-            embed.color = discord.Color.dark_red()
-            for i, field in enumerate(embed.fields):
-                if field.name == "Status":
-                    embed.set_field_at(i, name="Status", value=result.summary(), inline=True)
-                    break
-            
-            view = ScreeningView(flagged_member_id=flagged_member_id)
-            view.update_buttons_for_state('banned' if result.banned_in(guild.id) else 'initial')
-            await alert_message.edit(embed=embed, view=view)
-
-        except Exception as e:
-            logger.error(f"Failed to execute automated global ban for {member.name}: {e}", exc_info=True)
-
-    elif verdict_result.verdict == Verdict.SAFE:
-        try:
-            await member.timeout(None, reason="[Automated Action] Flag resolved as safe by AI analysis.")
-            
-            if llm_config.get("assign_role_on_safe") and llm_config.get("safe_role_id"):
-                role_id = llm_config.get("safe_role_id")
-                role = guild.get_role(role_id)
-                if role:
-                    await member.add_roles(role, reason="[Automated Action] User verified as safe.")
-                else:
-                    logger.warning(f"Could not find safe_role_id {role_id} in {guild.name}.")
-
-            logger.info(f"AUTOMATED IGNORE for {member.name} in {guild.name}.")
-            await alert_message.delete()
-        except Exception as e:
-            logger.error(f"Failed to execute automated ignore for {member.name}: {e}")
-
-async def delayed_action_wrapper(delay: int, bot: 'AntiScamBot', alert_message: discord.Message, flagged_member_id: int, verdict_result: AnalysisResult, llm_config: dict):
-    """
-    A wrapper coroutine that waits for a delay, then performs the automated action.
-    """
-    try:
-        await asyncio.sleep(delay)
-        logger.info(f"Delay complete for {flagged_member_id}. Performing automated action: {verdict_result.verdict.value}")
-        await perform_automated_action(bot, alert_message, flagged_member_id, verdict_result, llm_config)
-    except asyncio.CancelledError:
-        logger.info(f"Delayed action for {flagged_member_id} was cancelled by a moderator.")
-    finally:
-        if bot.pending_ai_actions.get(alert_message.id) is asyncio.current_task():
-            del bot.pending_ai_actions[alert_message.id]
-            
 def schedule_analysis(**kwargs):
     """Track tasks even while their first alert is being posted, for clean shutdown."""
     bot = kwargs["bot"]
@@ -205,17 +149,14 @@ async def start_llm_analysis_task(bot: 'AntiScamBot', alert_channel: discord.Tex
         if verdict is None:
             return
 
-        # The moderator may have deleted the alert while inference was running.
-        await alert_channel.fetch_message(alert_message.id)
         colors = {Verdict.MALICIOUS: "🔴", Verdict.SUSPICIOUS: "🟡", Verdict.SAFE: "🟢"}
         embed.add_field(name=f"🤖 {colors[verdict.verdict]} **{verdict.verdict.value}**",
                         value=verdict.reason[:1024], inline=False)
         alert_message = await alert_message.edit(embed=embed, view=view)
-        defaults = bot.config.get("llm_settings", {}).get("defaults", {})
-        settings = bot.config.get("llm_settings", {}).get("per_guild_settings", {}).get(str(alert_channel.guild.id), defaults)
+        settings = get_llm_settings(bot, alert_channel.guild.id)
         if settings.get("automation_mode") == "full" and verdict.verdict in (Verdict.MALICIOUS, Verdict.SAFE):
-            await delayed_action_wrapper(settings.get("automation_delay_seconds", 180),
-                bot, alert_message, flagged_member.id, verdict, settings)
+            await asyncio.sleep(settings.get("automation_delay_seconds", 180))
+            await perform_automated_action(bot, alert_message, flagged_member.id, verdict, settings)
     except asyncio.CancelledError:
         logger.info("AI analysis/action cancelled for user %s", flagged_member.id)
         raise

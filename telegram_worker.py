@@ -11,14 +11,16 @@ from pathlib import Path
 from time import monotonic
 
 from dotenv import load_dotenv
-from telegram import LinkPreviewOptions, MessageEntity, Update
+from telegram import Chat, LinkPreviewOptions, MessageEntity
 from telegram.constants import ChatMemberStatus
 from telegram.error import TelegramError
-from telegram.ext import Application, TypeHandler
+from telegram.ext import Application, ChatJoinRequestHandler, ChatMemberHandler, MessageHandler, filters
 
 from telegram_config import DATA, ConfigStore
-from telegram_content import custom_emoji_count, inline_button_urls, rich_content, split_urls, without_emoji_joiners
-from telegram_recording import JsonlRecorder, event_record, text_urls
+from telegram_content import (
+    custom_emoji_count, inline_button_urls, message_entities, rich_content, split_urls, text_urls, without_emoji_joiners,
+)
+from telegram_recording import JsonlRecorder, event_record
 from utils.text_filters import check_text_for_keywords
 
 logger = logging.getLogger("antiscam.telegram")
@@ -36,9 +38,10 @@ class TokenFormatter(logging.Formatter):
 
 def clip(text, limit):
     """Telegram limits text by UTF-16 units; preserve whole characters."""
-    encoded = str(text).encode("utf-16-le")
+    text = str(text)
+    encoded = text.encode("utf-16-le")
     return (encoded[:(limit - 1) * 2].decode("utf-16-le", errors="ignore") + "…"
-            if len(encoded) > limit * 2 else str(text))
+            if len(encoded) > limit * 2 else text)
 
 
 def alert_excerpt(text, excerpts):
@@ -59,7 +62,7 @@ def message_context(message, rich):
     """Describe delivered metadata; these labels do not determine a verdict."""
     if message is None:
         return {"message_types": [], "message_link": None}
-    types = []
+    types = set()
     for field, label in (
         ("photo", "photo"), ("video", "video"), ("video_note", "videonote"),
         ("audio", "audio"), ("voice", "voice"), ("animation", "gif"),
@@ -70,48 +73,82 @@ def message_context(message, rich):
         ("external_reply", "externalreply"), ("via_bot", "inline"), ("effect_id", "effect"),
     ):
         if getattr(message, field, None):
-            types.append(label)
+            types.add(label)
     if message.text or message.caption or rich.text:
-        types.append("text")
+        types.add("text")
     # Telegram supplies document alongside animation for backwards compatibility.
     if message.document and not message.animation:
-        types.append("document")
+        types.add("document")
     if message.sticker:
-        types.append("sticker")
+        types.add("sticker")
         for field, label in (("is_animated", "stickeranimated"), ("is_video", "stickervideo"),
                              ("premium_animation", "stickerpremium")):
             if getattr(message.sticker, field, None):
-                types.append(label)
+                types.add(label)
     origin = message.forward_origin
     if origin:
-        types.append("forward")
+        types.add("forward")
         kind = "bot" if origin.type == "user" and origin.sender_user.is_bot else origin.type
-        types.append("forward" + kind.replace("_", ""))
+        types.add("forward" + kind.replace("_", ""))
     if message.sender_chat and message.sender_chat.id != message.chat.id:
-        types.append("anonchannel")
+        types.add("anonchannel")
     if message.guest_bot_caller_user or message.guest_bot_caller_chat or message.guest_query_id:
-        types.append("guestbot")
+        types.add("guestbot")
     labels = {MessageEntity.CUSTOM_EMOJI: "emojicustom", MessageEntity.SPOILER: "spoiler",
               MessageEntity.URL: "url", MessageEntity.TEXT_LINK: "url", MessageEntity.EMAIL: "email",
               MessageEntity.PHONE_NUMBER: "phone", MessageEntity.CASHTAG: "cashtag"}
-    for entity in (*(message.entities or ()), *(message.caption_entities or ())):
+    for entity in message_entities(message):
         if entity.type == MessageEntity.BOT_COMMAND and entity.offset == 0:
-            types.append("command")
+            types.add("command")
         if entity.type in labels:
-            types.append(labels[entity.type])
+            types.add(labels[entity.type])
     if message.has_media_spoiler:
-        types.append("spoiler")
+        types.add("spoiler")
     if isinstance(message.api_kwargs.get("rich_message"), dict):
-        types.extend(("richmessage", *rich.layouts))
+        types.update(("richmessage", *rich.layouts))
         if rich.urls:
-            types.append("url")
+            types.add("url")
         if rich.custom_emoji_count:
-            types.append("emojicustom")
+            types.add("emojicustom")
     link = message.link if message.message_id > 0 else None
     # PTB adds ?thread=None to non-topic replies; retain the clean permalink.
     if link:
         link = link.removesuffix("?thread=None")
-    return {"message_types": sorted(set(types)) or ["other"], "message_link": link}
+    return {"message_types": sorted(types) or ["other"], "message_link": link}
+
+
+def _rule_matches(text, rulesets):
+    normalized = without_emoji_joiners(text)
+    split = None
+    hits = []
+    excerpts = {}
+    for label, rules in rulesets:
+        url_patterns = rules.get("url_regex_patterns")
+        if url_patterns is None:
+            hits.extend(check_text_for_keywords(normalized, rules, label, evidence=excerpts))
+        else:
+            if split is None:
+                split = split_urls(normalized)
+            prose, urls = split
+            hits.extend(check_text_for_keywords(prose, rules, label, evidence=excerpts))
+            url_rules = {"regex_patterns": url_patterns, "whitelisted_domains_regex": rules["whitelisted_domains_regex"]}
+            for url in urls:
+                hits.extend(check_text_for_keywords(url, url_rules, label + " bio URL", evidence=excerpts))
+    return list(dict.fromkeys(hits)), excerpts.values()
+
+
+def _alert_text(report):
+    evidence = "\n\n".join(f"{field}: {clip(', '.join(hits), 200)}\n{report['evidence'][field]}"
+                           for field, hits in report["matches"].items())
+    types = clip(", ".join(report["message_types"]), 240) or "not applicable"
+    link = report["message_link"] or "unavailable for this event/chat"
+    return (
+        f"Observation only — no action taken\nGroup: {report['group']} ({report['chat_id']})\n"
+        f"{report['actor_type'].title()}: {report['name']} ({report['user_id']})\n"
+        f"Source: {report['event']}; message ID: {report['message_id']}\n"
+        f"Types: {types}\nLink: {link}\n"
+        f"Admin: {report['admin_status']}; bio: {report['bio_status']}\n\n{evidence}"
+    )
 
 
 class TelegramScreening:
@@ -134,7 +171,7 @@ class TelegramScreening:
     def remember(self, key, value, seconds):
         self.cache[key] = (monotonic() + seconds, value)
         self.cache.move_to_end(key)
-        while len(self.cache) > 2048:
+        if len(self.cache) > 2048:
             self.cache.popitem(last=False)
 
     async def admin_status(self, bot, chat_id, user_id):
@@ -149,7 +186,9 @@ class TelegramScreening:
                 logger.warning("Telegram admin lookup unavailable for %s (%s); screening continues",
                                chat_id, type(error).__name__)
             self.remember(key, admins, 60)
-        return "unknown" if admins is None else "admin" if user_id in admins else "member"
+        if admins is None:
+            return "unknown"
+        return "admin" if user_id in admins else "member"
 
     async def bio(self, bot, user_id, seconds):
         key = ("bio", user_id, seconds)
@@ -165,7 +204,7 @@ class TelegramScreening:
                 self.remember(key, result, seconds)
         return result
 
-    async def screen(self, bot, chat, actor, group, event, *, message=None, supplied_bio=None, channel=False,
+    async def screen(self, bot, chat, actor, group, event, *, message=None, supplied_bio=None,
                      update_id=None, observed_at=None, event_date=None, skip_reason=None):
         started = monotonic()
         decision = {"verdict": "no_match", "matches": {}, "screened_fields": [], "admin_status": "not_checked",
@@ -180,8 +219,7 @@ class TelegramScreening:
                 rich = rich_content(message)
                 # Join service-message content belongs to the inviter, not the new member.
                 await self._screen(bot, chat, actor, group, event, decision, rich,
-                                   message=None if event == "join" else message,
-                                   supplied_bio=supplied_bio, channel=channel)
+                                   message=None if event == "join" else message)
         except (Exception, asyncio.CancelledError) as error:
             decision.update(verdict="error", error=type(error).__name__)
             raise
@@ -201,44 +239,41 @@ class TelegramScreening:
                     await asyncio.to_thread(self.recorder.write, record)
                 except Exception as error:
                     logger.error("Telegram recording failed (%s); screening continues", type(error).__name__)
-        return decision
 
-    async def _screen(self, bot, chat, actor, group, event, decision, rich, *, message=None, supplied_bio=None, channel=False):
+    async def _screen(self, bot, chat, actor, group, event, decision, rich, *, message):
+        channel = isinstance(actor, Chat)
+        settings = group.screening
         if not channel and (actor.is_bot or actor.id in group.whitelisted_user_ids):
             decision.update(verdict="skipped", skip_reason="bot" if actor.is_bot else "trusted_user")
             return
-        if channel and actor.id == chat.id and group.screening.skip_admins:
+        if channel and actor.id == chat.id and settings.skip_admins:
             decision.update(verdict="skipped", skip_reason="anonymous_admin")
             return
-        rulesets = [group.keywords.model_dump()]
+        rulesets = [("Local", group.keywords.model_dump())]
         if group.use_global_keywords:
-            rulesets.append(self.configs.global_keywords.model_dump())
+            rulesets.append(("Global", self.configs.global_keywords.model_dump()))
         field_rules = {
-            "name": [rules["username_keywords"] for rules in rulesets],
-            "message": [rules["bio_and_message_keywords"] for rules in rulesets],
-            "bio": [rules["bio_and_message_keywords"] if rules["bio_keywords"] is None
-                    else rules["bio_keywords"] for rules in rulesets],
+            "name": [(label, rules["username_keywords"]) for label, rules in rulesets],
+            "message": [(label, rules["bio_and_message_keywords"]) for label, rules in rulesets],
+            "bio": [(label, rules["bio_keywords"] or rules["bio_and_message_keywords"]) for label, rules in rulesets],
         }
-        check_name = group.screening.names and any(rules["substring"] or rules["smart"]
-                                                   for rules in field_rules["name"])
+        check_name = settings.names and any(rules["substring"] or rules["smart"] for _, rules in field_rules["name"])
 
         def has_content_rules(field):
             return any(rules["simple_keywords"] or rules["regex_patterns"] or rules.get("url_regex_patterns")
-                       for rules in field_rules[field])
+                       for _, rules in field_rules[field])
 
         check_content = has_content_rules("message")
-        check_bio = group.screening.bios and not channel and has_content_rules("bio")
+        check_bio = settings.bios and not channel and has_content_rules("bio")
         emoji_count = custom_emoji_count(message, rich)
-        threshold = group.screening.custom_emoji_threshold
+        threshold = settings.custom_emoji_threshold
         emoji_trigger = threshold > 0 and emoji_count >= threshold
         if not (check_name or (message is not None and check_content) or check_bio or emoji_trigger):
             decision.update(verdict="skipped", skip_reason="no_applicable_rules")
             return
-        admin_status = "not_checked"
-        if not channel and group.screening.skip_admins:
-            admin_status = await self.admin_status(bot, chat.id, actor.id)
-            decision["admin_status"] = admin_status
-            if admin_status == "admin":
+        if not channel and settings.skip_admins:
+            decision["admin_status"] = await self.admin_status(bot, chat.id, actor.id)
+            if decision["admin_status"] == "admin":
                 decision.update(verdict="skipped", skip_reason="admin")
                 return
         name = (actor.title or "") if channel else " ".join(filter(None, [actor.username, actor.full_name]))
@@ -247,18 +282,18 @@ class TelegramScreening:
             fields["name"] = name
         if message is not None and (check_content or emoji_trigger):
             # Hidden clickable text must not conceal the URL target from screening.
-            links = [entity.url for entity in (*(message.entities or ()), *(message.caption_entities or ()))
+            links = [entity.url for entity in message_entities(message)
                      if entity.type == MessageEntity.TEXT_LINK and entity.url]
             body = "\n".join(filter(None, [message.text, message.caption, *links,
                                           *inline_button_urls(message), rich.text, *rich.urls]))
             if body.strip() or emoji_trigger:
                 fields["message"] = body
-        bio_status = "not_needed" if group.screening.bios else "disabled"
+        bio_status = "not_needed" if settings.bios else "disabled"
         if check_bio:
-            if supplied_bio is not None:
-                bio_status, bio = "available", supplied_bio
+            if decision["bio"] is not None:
+                bio_status, bio = "available", decision["bio"]
             else:
-                bio_status, bio = await self.bio(bot, actor.id, group.screening.bio_cache_seconds)
+                bio_status, bio = await self.bio(bot, actor.id, settings.bio_cache_seconds)
             if bio.strip():
                 fields["bio"] = bio
             decision["bio"] = bio if bio_status == "available" else None
@@ -267,87 +302,64 @@ class TelegramScreening:
         if not fields:
             decision.update(verdict="skipped", skip_reason="no_screenable_content")
             return
-        matches = {}
-        evidence = {}
-        for field, text in fields.items():
-            hits = []
-            excerpts = {}
-            normalized = without_emoji_joiners(text)
-            for index, rules in enumerate(field_rules[field]):
-                label = "Local" if index == 0 else "Global"
-                url_patterns = rules.get("url_regex_patterns") if field == "bio" else None
-                if url_patterns is None:
-                    hits.extend(check_text_for_keywords(normalized, rules, label, evidence=excerpts))
-                    continue
-                prose, urls = split_urls(normalized)
-                hits.extend(check_text_for_keywords(prose, rules, label, evidence=excerpts))
-                url_rules = {"regex_patterns": url_patterns,
-                             "whitelisted_domains_regex": rules["whitelisted_domains_regex"]}
-                for url in urls:
-                    hits.extend(check_text_for_keywords(url, url_rules, label + " bio URL", evidence=excerpts))
-            evidence[field] = excerpts
+        excerpts = {}
+        for field, content in fields.items():
+            hits, excerpts[field] = _rule_matches(content, field_rules[field])
             if hits:
-                decision["matches"][field] = list(dict.fromkeys(hits))
-                matches[field] = [clip(hit, 200) for hit in decision["matches"][field]][:20]
+                decision["matches"][field] = hits
         if emoji_trigger:
             reason = f"Custom-emoji saturation: {emoji_count} (threshold {threshold})"
-            matches["message"] = [reason, *matches.get("message", [])][:20]
             decision["matches"]["message"] = [reason, *decision["matches"].get("message", [])]
-        cooldown = group.screening.bio_alert_cooldown_seconds
+        alerts = group.alerts
+        cooldown = settings.bio_alert_cooldown_seconds
         bio_alert_key = None
         previous_bio_alert = _MISSING
-        if cooldown and check_bio and bio_status == "available" and group.alerts.chat_id is not None:
-            bio_alert_key = ("bio_alert", chat.id, actor.id, group.alerts.chat_id,
-                             group.alerts.message_thread_id, cooldown)
+        if cooldown and check_bio and bio_status == "available" and alerts.chat_id is not None:
+            bio_alert_key = ("bio_alert", chat.id, actor.id, alerts.chat_id, alerts.message_thread_id, cooldown)
             previous_bio_alert = self.cached(bio_alert_key)
             if previous_bio_alert is not _MISSING and previous_bio_alert[0] != decision["bio"]:
                 self.cache.pop(bio_alert_key, None)
                 previous_bio_alert = _MISSING
 
-        if not matches:
+        if not decision["matches"]:
             return
+        matches = {field: [clip(hit, 200) for hit in hits[:20]] for field, hits in decision["matches"].items()}
         decision["verdict"] = "flagged"
         decision["alert_delivery"] = "not_configured"
         report = {
             "platform": "telegram", "mode": "observe", "chat_id": chat.id, "group": clip(group.name, 100),
             "user_id": actor.id, "actor_type": "channel" if channel else "user", "name": clip(name, 200),
             "event": event, "message_id": message.message_id if message else None,
-            "admin_status": admin_status, "bio_status": bio_status, "matches": matches,
+            "admin_status": decision["admin_status"], "bio_status": bio_status, "matches": matches,
             "custom_emoji_count": emoji_count,
-            "evidence": {field: alert_excerpt(fields[field], evidence[field].values()) for field in matches},
+            "evidence": {field: alert_excerpt(fields[field], excerpts[field]) for field in matches},
             **message_context(message, rich),
         }
         payload = json.dumps(report, ensure_ascii=False)
         logger.info("Telegram detection %s", payload, extra={"detection": report})
-        if group.alerts.chat_id is not None:
-            bio_only = bio_alert_key is not None and matches.keys() == {"bio"}
-            if bio_only:
-                signature = (decision["bio"], tuple(decision["matches"]["bio"]))
-                if previous_bio_alert == signature:
-                    decision["alert_delivery"] = "suppressed_duplicate_bio"
-                    return
-            evidence = "\n\n".join(f"{field}: {clip(', '.join(hits), 200)}\n{clip(report['evidence'][field], 700)}"
-                                   for field, hits in matches.items())
-            alert = (f"Observation only — no action taken\nGroup: {report['group']} ({chat.id})\n"
-                     f"{report['actor_type'].title()}: {report['name']} ({actor.id})\n"
-                     f"Source: {event}; message ID: {report['message_id']}\n"
-                     f"Types: {clip(', '.join(report['message_types']), 240) or 'not applicable'}\n"
-                     f"Link: {report['message_link'] or 'unavailable for this event/chat'}\n"
-                     f"Admin: {admin_status}; bio: {bio_status}\n\n{evidence}")
-            try:
-                await bot.send_message(
-                    group.alerts.chat_id, clip(alert, 3900),
-                    message_thread_id=group.alerts.message_thread_id,
-                    link_preview_options=LinkPreviewOptions(is_disabled=True),
-                    read_timeout=5, connect_timeout=3,
-                )
-                decision["alert_delivery"] = "sent"
-                if bio_only:
-                    self.remember(bio_alert_key, signature, cooldown)
-            except TelegramError as error:
-                decision.update(alert_delivery="failed", alert_error=type(error).__name__)
-                logger.warning("Telegram alert delivery failed for %s (%s); observation retained in logs",
-                               chat.id, type(error).__name__)
+        if alerts.chat_id is None:
+            return
+        signature = None
+        if bio_alert_key is not None and matches.keys() == {"bio"}:
+            signature = (decision["bio"], tuple(decision["matches"]["bio"]))
+            if previous_bio_alert == signature:
+                decision["alert_delivery"] = "suppressed_duplicate_bio"
+                return
+        try:
+            await bot.send_message(
+                alerts.chat_id, clip(_alert_text(report), 3900),
+                message_thread_id=alerts.message_thread_id,
+                link_preview_options=LinkPreviewOptions(is_disabled=True),
+                read_timeout=5, connect_timeout=3,
+            )
+        except TelegramError as error:
+            decision.update(alert_delivery="failed", alert_error=type(error).__name__)
+            logger.warning("Telegram alert delivery failed for %s (%s); observation retained in logs",
+                           chat.id, type(error).__name__)
+        else:
+            decision["alert_delivery"] = "sent"
+            if signature is not None:
+                self.remember(bio_alert_key, signature, cooldown)
 
     async def join(self, bot, chat, actor, group, date, **event_info):
         key = ("join", chat.id, actor.id, int(date.timestamp()))
@@ -361,57 +373,63 @@ class TelegramScreening:
         await self.screen(bot, chat, actor, group, "join", event_date=date.isoformat(),
                           skip_reason=reason, **event_info)
 
-    async def handle(self, update, context):
-        event_info = {"update_id": update.update_id, "observed_at": datetime.now(timezone.utc).isoformat()}
+    def enabled_group(self, chat):
+        if chat.type not in ("group", "supergroup"):
+            return None
         self.configs.reload()
-        chat = update.effective_chat
-        if chat is not None and chat.type == "private" and update.message:
+        group = self.configs.groups.get(chat.id)
+        return group if group is not None and group.enabled else None
+
+    async def handle_membership(self, update, context):
+        change = update.chat_member or update.my_chat_member
+        chat = change.chat
+        group = self.enabled_group(chat)
+        if group is None:
+            return
+        self.cache.pop(("admins", chat.id), None)
+        if update.my_chat_member:
+            logger.info("Telegram membership: %s (%s), bot status %s", group.name, chat.id,
+                        change.new_chat_member.status)
+        elif not _is_member(change.old_chat_member) and _is_member(change.new_chat_member):
+            await self.join(context.bot, chat, change.new_chat_member.user, group, change.date,
+                            update_id=update.update_id)
+
+    async def handle_join_request(self, update, context):
+        request = update.chat_join_request
+        chat = request.chat
+        if group := self.enabled_group(chat):
+            await self.screen(context.bot, chat, request.from_user, group, "join_request",
+                              supplied_bio=request.bio, event_date=request.date.isoformat(),
+                              skip_reason=None if group.screening.joins else "joins_disabled",
+                              update_id=update.update_id)
+
+    async def handle_message(self, update, context):
+        observed_at = datetime.now(timezone.utc).isoformat()
+        message = update.effective_message
+        chat = message.chat
+        if chat.type == "private" and update.message:
             logger.info("Telegram private chat available: %s", chat.id, extra={"private_chat_id": chat.id})
             return
-        if chat is None or chat.type not in ("group", "supergroup"):
-            return
-        group = self.configs.groups.get(chat.id)
-        if group is None or not group.enabled:
-            return
-        bot = context.bot
-        member_update = update.chat_member or update.my_chat_member
-        if member_update:
-            self.cache.pop(("admins", chat.id), None)
-            if update.my_chat_member:
-                logger.info("Telegram membership: %s (%s), bot status %s", group.name, chat.id,
-                            member_update.new_chat_member.status)
-                return
-
-            def is_member(member):
-                return (member.status in (ChatMemberStatus.MEMBER, ChatMemberStatus.ADMINISTRATOR,
-                                          ChatMemberStatus.OWNER)
-                        or (member.status == ChatMemberStatus.RESTRICTED and member.is_member))
-
-            if not is_member(member_update.old_chat_member) and is_member(member_update.new_chat_member):
-                await self.join(bot, chat, member_update.new_chat_member.user, group, member_update.date, **event_info)
-            return
-        if update.chat_join_request:
-            request = update.chat_join_request
-            await self.screen(bot, chat, request.from_user, group, "join_request", supplied_bio=request.bio,
-                              event_date=request.date.isoformat(),
-                              skip_reason=None if group.screening.joins else "joins_disabled", **event_info)
-            return
-        message = update.message or update.edited_message
-        if message is None:
+        group = self.enabled_group(chat)
+        if group is None:
             return
         if message.new_chat_members:
             for member in message.new_chat_members:
-                await self.join(bot, chat, member, group, message.date, message=message, **event_info)
+                await self.join(context.bot, chat, member, group, message.date, message=message,
+                                update_id=update.update_id, observed_at=observed_at)
             return
-        event = "edit" if update.edited_message else "message"
-        enabled = group.screening.edits if update.edited_message else group.screening.messages
+        event, enabled = ("edit", group.screening.edits) if update.edited_message else ("message", group.screening.messages)
         actor = message.sender_chat or message.from_user
-        reason = None if enabled else "edits_disabled" if update.edited_message else "messages_disabled"
+        reason = None if enabled else f"{event}s_disabled"
         if actor is None:
             reason = "missing_actor"
-        await self.screen(bot, chat, actor, group, event, message=message, channel=bool(message.sender_chat),
-                          skip_reason=reason, **event_info)
+        await self.screen(context.bot, chat, actor, group, event, message=message,
+                          skip_reason=reason, update_id=update.update_id, observed_at=observed_at)
 
+
+def _is_member(member):
+    return (member.status in (ChatMemberStatus.MEMBER, ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.OWNER)
+            or (member.status == ChatMemberStatus.RESTRICTED and member.is_member))
 
 async def handle_error(update, context):
     # Exception strings and HTTP request logging can contain the credential-bearing API URL.
@@ -434,7 +452,11 @@ def build_application(token, *, config_dir=DATA / "telegram" / "groups", global_
         builder = builder.base_url(base_url)
     app = builder.build()
     app.bot_data["screening"] = engine
-    app.add_handler(TypeHandler(Update, engine.handle))
+    app.add_handlers([
+        MessageHandler(filters.UpdateType.MESSAGES, engine.handle_message),
+        ChatMemberHandler(engine.handle_membership, ChatMemberHandler.ANY_CHAT_MEMBER),
+        ChatJoinRequestHandler(engine.handle_join_request),
+    ])
     app.add_error_handler(handle_error)
     return app
 

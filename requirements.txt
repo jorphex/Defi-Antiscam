@@ -1,6 +1,6 @@
-discord.py
+discord.py>=2.6
 google-genai
-pydantic
+pydantic>=2,<3
 python-dotenv
 unidecode
 aiosqlite

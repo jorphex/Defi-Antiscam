@@ -5,12 +5,23 @@ import re
 from pathlib import Path
 from typing import Annotated
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, model_validator
 from ruamel.yaml import YAML
 from ruamel.yaml.error import YAMLError
 
 logger = logging.getLogger("antiscam.telegram")
 DATA = Path(__file__).resolve().parent / "data"
+
+
+def _valid_regex(pattern: str) -> str:
+    try:
+        re.compile(pattern)
+    except re.error as error:
+        raise ValueError("Invalid regular expression") from error
+    return pattern
+
+
+Regex = Annotated[str, AfterValidator(_valid_regex)]
 
 
 class ConfigModel(BaseModel):
@@ -24,28 +35,13 @@ class NameRules(ConfigModel):
 
 class ContentRules(ConfigModel):
     simple_keywords: list[str] = Field(default_factory=list)
-    regex_patterns: list[str] = Field(default_factory=list)
-    whitelisted_domains_regex: list[str] = Field(default_factory=list)
-
-    @field_validator("regex_patterns", "whitelisted_domains_regex")
-    @classmethod
-    def valid_regex(cls, patterns):
-        for pattern in patterns:
-            try:
-                re.compile(pattern)
-            except re.error as error:
-                raise ValueError("Invalid regular expression") from error
-        return patterns
+    regex_patterns: list[Regex] = Field(default_factory=list)
+    whitelisted_domains_regex: list[Regex] = Field(default_factory=list)
 
 
 class BioRules(ContentRules):
     # An explicit list separates URL rules from bio prose rules.
-    url_regex_patterns: list[str] | None = None
-
-    @field_validator("url_regex_patterns")
-    @classmethod
-    def valid_url_regex(cls, patterns):
-        return cls.valid_regex(patterns) if patterns is not None else None
+    url_regex_patterns: list[Regex] | None = None
 
 
 class Keywords(ConfigModel):
@@ -124,7 +120,7 @@ class ConfigStore:
         self.errors = []
         for path in paths:
             try:
-                group = GroupConfig.model_validate(yaml.load(path.read_text()))
+                group = GroupConfig.model_validate(yaml.load(path.read_text(encoding="utf-8")))
             except (OSError, ValueError, TypeError, YAMLError) as error:
                 self.errors.append(path.name)
                 group = self._groups_by_path.get(path)
@@ -143,7 +139,7 @@ class ConfigStore:
         global_keywords = self.global_keywords
         if any(group.enabled and group.use_global_keywords for group in groups.values()):
             try:
-                raw = yaml.load(self.global_path.read_text())
+                raw = yaml.load(self.global_path.read_text(encoding="utf-8"))
                 rules = raw.get("global_keywords", {})
                 global_keywords = Keywords.model_validate({key: value for key, value in rules.items()
                                                            if key in Keywords.model_fields})

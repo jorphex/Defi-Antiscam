@@ -7,13 +7,9 @@ import asyncio
 import os
 
 # --- LOGGING SETUP ---
-# This setup is perfect and should stay here.
 logger = logging.getLogger()
 logger.setLevel(logging.INFO)
 logging.getLogger('google').setLevel(logging.WARNING)
-
-logging.getLogger('google.generativeai').setLevel(logging.WARNING)
-logging.getLogger('google.api_core').setLevel(logging.WARNING)
 
 if not logger.handlers:
     handler = logging.StreamHandler(sys.stdout)
@@ -29,7 +25,6 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(BASE_DIR, "data")
 SERVERS_CONFIG_DIR = os.path.join(DATA_DIR, "servers")
 LEGACY_DATA_DIR = os.path.join(BASE_DIR, "legacy", "data")
-COGS_DIR = os.path.join(BASE_DIR, "cogs")
 
 load_dotenv(os.path.join(BASE_DIR, ".env"))
 BOT_TOKEN = os.getenv("ANTISCAM_BOT_TOKEN")

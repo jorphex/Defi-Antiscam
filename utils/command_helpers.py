@@ -1,261 +1,173 @@
-# /antiscam/utils/command_helpers.py
+import copy
+import re
 
 import discord
-import re
-import copy
 
 import data_manager
 from config import logger
 
-# --- COMMAND HELPERS ---
-async def add_global_keyword_to_list(interaction: discord.Interaction, keyword: str, primary_key: str, secondary_key: str = None):
+MISSING_KEYWORDS = "❌ Could not load the keywords file. Please check the bot's logs."
+
+
+def _editable_rules(keywords, guild_id):
+    if guild_id is None:
+        return keywords.setdefault("global_keywords", {})
+    return keywords.setdefault("per_server_keywords", {}).setdefault(str(guild_id), {})
+
+
+async def change_keyword(interaction, keyword, section, key, *, add: bool, is_global: bool = False):
     keyword = keyword.lower().strip()
     if not keyword:
         await interaction.followup.send("❌ Keyword cannot be empty.")
         return
 
-    keywords_data = copy.deepcopy(await data_manager.load_keywords(refresh=True))
-    if keywords_data is None:
-        await interaction.followup.send("❌ Could not load the keywords file. Please check the bot's logs.")
+    keywords = copy.deepcopy(await data_manager.load_keywords(refresh=True))
+    if keywords is None:
+        await interaction.followup.send(MISSING_KEYWORDS)
         return
 
-    global_keywords = keywords_data.setdefault("global_keywords", {})
-    
-    target_list = None
-    if secondary_key:
-        primary_dict = global_keywords.setdefault(primary_key, {})
-        target_list = primary_dict.setdefault(secondary_key, [])
+    guild_id = None if is_global else interaction.guild.id
+    scope = "the GLOBAL list" if is_global else "this server's local list"
+    target = _editable_rules(keywords, guild_id).setdefault(section, {}).setdefault(key, [])
+    if add:
+        if keyword in target:
+            await interaction.followup.send(f"⚠️ The keyword '{keyword}' is already in {scope}.")
+            return
+        target.append(keyword)
+        change = "added to"
     else:
-        target_list = global_keywords.setdefault(primary_key, [])
+        if keyword not in target:
+            await interaction.followup.send(f"❌ Keyword '{keyword}' was not found in {scope}.")
+            return
+        target.remove(keyword)
+        change = "removed from"
 
-    if keyword in target_list:
-        await interaction.followup.send(f"⚠️ The keyword '{keyword}' is already in the global list.")
-        return
+    await data_manager.save_keywords(keywords, guild_id=guild_id)
+    logger.info("%s %s: keyword %r %s %s", interaction.user.name, guild_id, keyword, change, scope)
+    await interaction.followup.send(f"✅ Keyword '{keyword}' has been {change} {scope}.")
 
-    target_list.append(keyword)
-    await data_manager.save_keywords(keywords_data)
-
-    logger.info(f"OWNER {interaction.user.name} added global keyword '{keyword}'.")
-    await interaction.followup.send(f"✅ Keyword '{keyword}' has been successfully added to the GLOBAL list.")
-
-async def remove_global_keyword_from_list(interaction: discord.Interaction, keyword: str, primary_key: str, secondary_key: str = None):
-    keyword = keyword.lower().strip()
-    if not keyword:
-        await interaction.followup.send("❌ Keyword cannot be empty.")
-        return
-
-    keywords_data = copy.deepcopy(await data_manager.load_keywords(refresh=True))
-    global_keywords = keywords_data.get("global_keywords", {})
-    
-    target_list = None
-    if secondary_key:
-        target_list = global_keywords.get(primary_key, {}).get(secondary_key, [])
-    else:
-        target_list = global_keywords.get(primary_key, [])
-
-    if keyword in target_list:
-        target_list.remove(keyword)
-        await data_manager.save_keywords(keywords_data)
-        logger.info(f"OWNER {interaction.user.name} removed global keyword '{keyword}'.")
-        await interaction.followup.send(f"✅ Keyword '{keyword}' has been removed from the GLOBAL list.")
-    else:
-        await interaction.followup.send(f"❌ Keyword '{keyword}' was not found in the GLOBAL list.")
 
 def format_keyword_list(ruleset: dict, list_title: str) -> str:
-    output = f"**{list_title}**\n"
-    has_keywords = False
-    
-    substring_keywords = ruleset.get("username_keywords", {}).get("substring", [])
-    if substring_keywords:
-        has_keywords = True
-        output += f"__Username (Substring Match):__\n`{', '.join(substring_keywords)}`\n"
-        
-    smart_keywords = ruleset.get("username_keywords", {}).get("smart", [])
-    if smart_keywords:
-        has_keywords = True
-        output += f"__Username (Smart Match):__\n`{', '.join(smart_keywords)}`\n"
-        
-    bio_keywords = ruleset.get("bio_and_message_keywords", {}).get("simple_keywords", [])
-    if bio_keywords:
-        has_keywords = True
-        output += f"__Bio & Message (Smart Match):__\n`{', '.join(bio_keywords)}`\n"
-        
-    regex_patterns = ruleset.get("bio_and_message_keywords", {}).get("regex_patterns", [])
-    if regex_patterns:
-        has_keywords = True
-        bulleted_patterns = '\n'.join([f"**`{i}`**. `{pattern}`" for i, pattern in enumerate(regex_patterns, 1)])
-        output += f"__Bio & Message (Regex):__\n{bulleted_patterns}\n"
+    names = ruleset.get("username_keywords", {})
+    content = ruleset.get("bio_and_message_keywords", {})
+    lines = [f"**{list_title}**"]
+    for label, words in (
+        ("Username (Substring Match)", names.get("substring")),
+        ("Username (Smart Match)", names.get("smart")),
+        ("Bio & Message (Substring Match)", content.get("simple_keywords")),
+    ):
+        if words:
+            lines.extend((f"__{label}:__", f"`{', '.join(words)}`"))
+    if patterns := content.get("regex_patterns"):
+        lines.append("__Bio & Message (Regex):__")
+        lines.extend(f"**`{index}`**. `{pattern}`" for index, pattern in enumerate(patterns, 1))
+    if len(lines) == 1:
+        lines.append("*No keywords configured in this category.*")
+    return "\n".join(lines) + "\n\n"
 
-    if not has_keywords:
-        output += "*No keywords configured in this category.*\n"
-        
-    return output + "\n"
 
-async def add_keyword_to_list(interaction: discord.Interaction, keyword: str, primary_key: str, secondary_key: str = None):
-    keyword = keyword.lower().strip()
-    if not keyword:
-        await interaction.followup.send("❌ Keyword cannot be empty.")
-        return
-
-    keywords_data = copy.deepcopy(await data_manager.load_keywords(refresh=True))
-    guild_id_str = str(interaction.guild.id)
-
-    server_keywords_parent = keywords_data.setdefault("per_server_keywords", {})
-    server_keywords = server_keywords_parent.setdefault(guild_id_str, {
-        "username_keywords": {"substring": [], "smart": []},
-        "bio_and_message_keywords": {"simple_keywords": [], "regex_patterns": []}
-    })
-    
-    target_list = None
-    if secondary_key:
-        primary_dict = server_keywords.setdefault(primary_key, {})
-        target_list = primary_dict.setdefault(secondary_key, [])
+def regex_patterns(keywords, guild_id):
+    if guild_id is None:
+        rules = keywords.get("global_keywords", {})
     else:
-        target_list = server_keywords.setdefault(primary_key, [])
+        rules = keywords.get("per_server_keywords", {}).get(str(guild_id), {})
+    return rules.get("bio_and_message_keywords", {}).get("regex_patterns", [])
 
-    if keyword in target_list:
-        await interaction.followup.send(f"⚠️ The keyword '{keyword}' is already in this server's local list.")
-        return
 
-    target_list.append(keyword)
-    await data_manager.save_keywords(keywords_data, guild_id=guild_id_str)
-
-    logger.info(f"Moderator {interaction.user.name} in {interaction.guild.name} added keyword '{keyword}'.")
-    await interaction.followup.send(f"✅ Keyword '{keyword}' has been added to this server's local list.")
-
-async def add_regex_to_list(interaction: discord.Interaction, pattern: str, is_global: bool):
+def _pattern_error(pattern):
     try:
         re.compile(pattern)
-    except re.error as e:
-        logger.warning(f"Moderator {interaction.user.name} tried to add an invalid regex: {pattern}. Error: {e}")
-        await interaction.followup.send(f"❌ **Invalid Regex:** That pattern is not valid.\n`{e}`\nPlease test your pattern with `/test-regex` first.")
-        return
+    except re.error as error:
+        return f"❌ **Invalid Regex:** That pattern is not valid.\n`{error}`\nTry `/test-new-regex` first."
 
-    keywords_data = copy.deepcopy(await data_manager.load_keywords(refresh=True))
-    target_list = None
-    list_name = ""
 
-    if is_global:
-        global_keywords = keywords_data.setdefault("global_keywords", {})
-        bio_keywords = global_keywords.setdefault("bio_and_message_keywords", {})
-        target_list = bio_keywords.setdefault("regex_patterns", [])
-        list_name = "GLOBAL"
-    else:
-        guild_id_str = str(interaction.guild.id)
-        server_keywords_parent = keywords_data.setdefault("per_server_keywords", {})
-        server_keywords = server_keywords_parent.setdefault(guild_id_str, {})
-        bio_keywords = server_keywords.setdefault("bio_and_message_keywords", {})
-        target_list = bio_keywords.setdefault("regex_patterns", [])
-        list_name = "local"
-
-    if pattern in target_list:
-        await interaction.followup.send(f"⚠️ That regex pattern is already in the {list_name} list.")
-        return
-
-    target_list.append(pattern)
-    await data_manager.save_keywords(keywords_data, guild_id=None if is_global else guild_id_str)
-    logger.info(f"User {interaction.user.name} added {list_name} regex: '{pattern}'")
-    await interaction.followup.send(f"✅ Regex pattern has been successfully added to the **{list_name}** list.")
-
-async def remove_keyword_from_list(interaction: discord.Interaction, keyword: str, primary_key: str, secondary_key: str = None):
-    keyword = keyword.lower().strip()
-    if not keyword:
-        await interaction.followup.send("❌ Keyword cannot be empty.")
-        return
-
-    keywords_data = copy.deepcopy(await data_manager.load_keywords(refresh=True))
-    guild_id_str = str(interaction.guild.id)
-    
-    server_keywords = keywords_data.get("per_server_keywords", {}).get(guild_id_str, {})
-    
-    target_list = None
-    if secondary_key:
-        target_list = server_keywords.get(primary_key, {}).get(secondary_key, [])
-    else:
-        target_list = server_keywords.get(primary_key, [])
-
-    if keyword in target_list:
-        target_list.remove(keyword)
-        await data_manager.save_keywords(keywords_data, guild_id=guild_id_str)
-        logger.info(f"Moderator {interaction.user.name} in {interaction.guild.name} removed keyword '{keyword}'.")
-        await interaction.followup.send(f"✅ Keyword '{keyword}' has been removed from this server's local list.")
-    else:
-        await interaction.followup.send(f"❌ Keyword '{keyword}' was not found in this server's local list.")
-
-async def remove_regex_from_list_by_id(interaction: discord.Interaction, index: int, is_global: bool):
+def _index_error(patterns, index, scope):
     if index <= 0:
-        await interaction.followup.send("❌ Index must be a positive number. Use `/list-keywords` to find the correct ID.")
+        return "❌ Index must be a positive number. Use `/list-keywords` to find the correct ID."
+    if index > len(patterns):
+        return f"❌ No regex pattern with ID **`{index}`** in the {scope} list. Use `/list-keywords` to see IDs."
+
+
+def _replacement_error(patterns, index, pattern, scope):
+    if error := _index_error(patterns, index, scope):
+        return error
+    if pattern == patterns[index - 1]:
+        return "ℹ️ The new regex is identical to the current entry. No changes were made."
+    if pattern in patterns:
+        return f"⚠️ That regex pattern already exists in the {scope} list under a different ID."
+
+
+async def add_regex_to_list(interaction, pattern, is_global):
+    if error := _pattern_error(pattern):
+        await interaction.followup.send(error)
+        return
+    keywords = copy.deepcopy(await data_manager.load_keywords(refresh=True))
+    if keywords is None:
+        await interaction.followup.send(MISSING_KEYWORDS)
+        return
+    guild_id = None if is_global else interaction.guild.id
+    scope = "GLOBAL" if is_global else "local"
+    target = _editable_rules(keywords, guild_id).setdefault("bio_and_message_keywords", {}).setdefault("regex_patterns", [])
+    if pattern in target:
+        await interaction.followup.send(f"⚠️ That regex pattern is already in the {scope} list.")
+        return
+    target.append(pattern)
+    await data_manager.save_keywords(keywords, guild_id=guild_id)
+    logger.info("%s added %s regex %r", interaction.user.name, scope, pattern)
+    await interaction.followup.send(f"✅ Regex pattern has been successfully added to the **{scope}** list.")
+
+
+async def remove_regex_from_list_by_id(interaction, index, is_global):
+    keywords = copy.deepcopy(await data_manager.load_keywords(refresh=True))
+    if keywords is None:
+        await interaction.followup.send(MISSING_KEYWORDS)
+        return
+    guild_id = None if is_global else interaction.guild.id
+    scope = "GLOBAL" if is_global else "local"
+    target = regex_patterns(keywords, guild_id)
+    if error := _index_error(target, index, scope):
+        await interaction.followup.send(error)
+        return
+    old = target.pop(index - 1)
+    await data_manager.save_keywords(keywords, guild_id=guild_id)
+    logger.info("%s removed %s regex #%s: %r", interaction.user.name, scope, index, old)
+    await interaction.followup.send(f"✅ Regex pattern **`{index}`** has been removed from the **{scope}** list.\n> `{old[:1700]}`")
+
+
+async def prepare_regex_edit(interaction: discord.Interaction, guild_id: int | None, index: int, pattern: str):
+    if error := _pattern_error(pattern):
+        await interaction.followup.send(error)
+        return None
+    keywords = await data_manager.load_keywords(refresh=True)
+    if keywords is None:
+        await interaction.followup.send(MISSING_KEYWORDS)
+        return None
+    patterns = regex_patterns(keywords, guild_id)
+    scope = "GLOBAL" if guild_id is None else "local"
+    if error := _replacement_error(patterns, index, pattern, scope):
+        await interaction.followup.send(error)
+        return None
+    return patterns[index - 1]
+
+
+async def edit_regex_by_id(interaction, guild_id, index, original, pattern):
+    keywords = copy.deepcopy(await data_manager.load_keywords(refresh=True))
+    if keywords is None:
+        await interaction.followup.send(MISSING_KEYWORDS)
+        return
+    target = regex_patterns(keywords, guild_id)
+    if index > len(target) or target[index - 1] != original:
+        await interaction.followup.send("❌ This regex entry changed after the preview. Run the edit command again.")
         return
 
-    keywords_data = copy.deepcopy(await data_manager.load_keywords(refresh=True))
-    target_list = None
-    list_name = ""
-    
-    if is_global:
-        target_list = keywords_data.get("global_keywords", {}).get("bio_and_message_keywords", {}).get("regex_patterns", [])
-        list_name = "GLOBAL"
-    else:
-        guild_id_str = str(interaction.guild.id)
-        target_list = keywords_data.get("per_server_keywords", {}).get(guild_id_str, {}).get("bio_and_message_keywords", {}).get("regex_patterns", [])
-        list_name = "local"
-
-    real_index = index - 1
-
-    if target_list and 0 <= real_index < len(target_list):
-        removed_pattern = target_list.pop(real_index)
-        await data_manager.save_keywords(keywords_data, guild_id=None if is_global else guild_id_str)
-        logger.info(f"User {interaction.user.name} removed {list_name} regex by ID #{index}: '{removed_pattern}'")
-        await interaction.followup.send(f"✅ Regex pattern **`{index}`** has been removed from the **{list_name}** list.\n> `{removed_pattern}`")
-    else:
-        await interaction.followup.send(f"❌ Invalid ID **`{index}`**. There is no regex pattern with that ID in the {list_name} list. Use `/list-keywords` to see available IDs.")
-
-async def edit_regex_by_id(interaction: discord.Interaction, index: int, new_pattern: str, is_global: bool):
-    if index <= 0:
-        await interaction.followup.send("❌ Index must be a positive number. Use `/list-keywords` to find the correct ID.")
+    scope = "GLOBAL" if guild_id is None else "local"
+    if error := _replacement_error(target, index, pattern, scope):
+        await interaction.followup.send(error)
         return
-
-    try:
-        re.compile(new_pattern)
-    except re.error as e:
-        logger.warning(f"Moderator {interaction.user.name} tried to edit to an invalid regex: {new_pattern}. Error: {e}")
-        await interaction.followup.send(f"❌ **Invalid Regex:** That pattern is not valid.\n`{e}`\nPlease test your pattern with `/test-regex` first.")
-        return
-
-    keywords_data = copy.deepcopy(await data_manager.load_keywords(refresh=True))
-    target_list = None
-    list_name = ""
-
-    if is_global:
-        target_list = keywords_data.get("global_keywords", {}).get("bio_and_message_keywords", {}).get("regex_patterns", [])
-        list_name = "GLOBAL"
-    else:
-        guild_id_str = str(interaction.guild.id)
-        target_list = keywords_data.get("per_server_keywords", {}).get(guild_id_str, {}).get("bio_and_message_keywords", {}).get("regex_patterns", [])
-        list_name = "local"
-
-    real_index = index - 1
-
-    if not target_list or not (0 <= real_index < len(target_list)):
-        await interaction.followup.send(f"❌ Invalid ID **`{index}`**. There is no regex pattern with that ID in the {list_name} list. Use `/list-keywords` to see available IDs.")
-        return
-
-    old_pattern = target_list[real_index]
-    if new_pattern == old_pattern:
-        await interaction.followup.send("ℹ️ The new regex is identical to the current entry. No changes were made.")
-        return
-
-    if new_pattern in target_list:
-        await interaction.followup.send(f"⚠️ That regex pattern already exists in the {list_name} list under a different ID. No changes were made.")
-        return
-
-    target_list[real_index] = new_pattern
-    await data_manager.save_keywords(keywords_data, guild_id=None if is_global else guild_id_str)
-    logger.info(
-        f"User {interaction.user.name} edited {list_name} regex by ID #{index}: "
-        f"'{old_pattern}' -> '{new_pattern}'"
-    )
+    target[index - 1] = pattern
+    await data_manager.save_keywords(keywords, guild_id=guild_id)
+    logger.info("%s edited %s regex #%s: %r -> %r", interaction.user.name, scope, index, original, pattern)
     await interaction.followup.send(
-        f"✅ Regex pattern **`{index}`** has been updated in the **{list_name}** list.\n"
-        f"> **Old:** `{old_pattern}`\n"
-        f"> **New:** `{new_pattern}`"
+        f"✅ Regex pattern **`{index}`** has been updated in the **{scope}** list.\n"
+        f"> **Old:** `{original[:800]}`\n> **New:** `{pattern[:800]}`"
     )

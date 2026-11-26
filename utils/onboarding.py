@@ -1,6 +1,4 @@
 """Checkpointed historical ban application. No live federation policy changes."""
-import asyncio
-
 import aiosqlite
 import discord
 
@@ -39,6 +37,15 @@ async def run_onboarding(bot, guild, report):
                              (status, guild_id, user_id))
             await db.commit()
 
+        async def eligible_ban(user_id):
+            async with db.execute("""
+                SELECT reason FROM bans WHERE user_id = ? AND NOT EXISTS (
+                    SELECT 1 FROM onboarding_exclusions WHERE guild_id = ? AND user_id = ?
+                )
+            """, (user_id, guild_id, user_id)) as cursor:
+                record = await cursor.fetchone()
+            return None if data_manager.is_user_whitelisted(user_id, bot.config) else record
+
         last_id = ""
         while True:
             async with db.execute("""
@@ -51,28 +58,23 @@ async def run_onboarding(bot, guild, report):
                 break
             for user_id, prior_status in chunk:
                 last_id = user_id
-                async with db.execute("""
-                    SELECT reason FROM bans WHERE user_id = ? AND NOT EXISTS (
-                        SELECT 1 FROM onboarding_exclusions WHERE guild_id = ? AND user_id = ?
-                    )
-                """, (user_id, guild_id, user_id)) as cursor:
-                    record = await cursor.fetchone()
-                if not record or data_manager.is_user_whitelisted(user_id, bot.config):
+                if not await eligible_ban(user_id):
                     await finish(user_id, "skipped")
                     continue
 
                 user = discord.Object(id=int(user_id))
+                uncertain = prior_status in ("applying", "review")
                 try:
                     await guild.fetch_ban(user)
                 except discord.NotFound:
-                    if prior_status in ("applying", "review"):
+                    if uncertain:
                         # A crash may have occurred after Discord applied the ban, followed by
                         # a local unban while offline. Never guess and re-ban this account.
                         await finish(user_id, "review")
                         continue
                 except Exception:
                     logger.exception("Onboarding could not check user %s in guild %s", user_id, guild_id)
-                    await finish(user_id, "review" if prior_status in ("applying", "review") else "failed")
+                    await finish(user_id, "review" if uncertain else "failed")
                     continue
                 else:
                     await finish(user_id, "already_banned")
@@ -80,16 +82,15 @@ async def run_onboarding(bot, guild, report):
 
                 async with data_manager.ban_action_lock(user_id):
                     # Serialize the final recheck and Discord action with master removal/local overrides.
-                    async with db.execute("""
-                        SELECT reason FROM bans WHERE user_id = ? AND NOT EXISTS (
-                            SELECT 1 FROM onboarding_exclusions WHERE guild_id = ? AND user_id = ?
-                        )
-                    """, (user_id, guild_id, user_id)) as cursor:
-                        record = await cursor.fetchone()
-                    if not record or data_manager.is_user_whitelisted(user_id, bot.config):
+                    record = await eligible_ban(user_id)
+                    if not record:
                         await finish(user_id, "skipped")
                         continue
                     await finish(user_id, "applying")
+                    # Config reloads can change the whitelist while the checkpoint is being written.
+                    if data_manager.is_user_whitelisted(user_id, bot.config):
+                        await finish(user_id, "skipped")
+                        continue
                     try:
                         await guild.ban(user, reason=f"Federated ban sync. Original reason: {record[0] or 'N/A'}"[:512],
                                         delete_message_seconds=get_delete_days_for_guild(bot, guild) * 86400)
@@ -99,10 +100,7 @@ async def run_onboarding(bot, guild, report):
                         logger.warning("Onboarding ban failed for %s in %s: %s", user_id, guild_id, exc)
                         if exc.status == 429 or exc.code == 30035:
                             # Stop this pass on throttling. The remaining queue stays pending.
-                            await report(await data_manager.get_onboarding_counts(guild.id))
                             return await data_manager.get_onboarding_counts(guild.id)
-                    except asyncio.CancelledError:
-                        raise  # 'applying' remains durable for conservative recovery.
                     except Exception:
                         await finish(user_id, "review")
                         logger.exception("Onboarding action outcome unknown for %s in %s", user_id, guild_id)

@@ -1,5 +1,7 @@
 # /antiscam/cogs/mod_commands.py
 
+import asyncio
+
 import discord
 from discord import app_commands
 from discord.ext import commands
@@ -9,12 +11,12 @@ from typing import TYPE_CHECKING
 
 import data_manager
 import screening_handler
-from ui.views import ConfirmScanView, RegexTestModal, OnboardView, ConfirmGlobalBanView, AlreadyBannedView, ConfirmGlobalUnbanView, LookupPaginatorView, KeywordPaginatorView, TestCurrentRegexModal, ConfirmMassBanView, ConfirmMassKickView, ConfirmRegexEditView
+from ui.views import ConfirmRunView, RegexTestModal, OnboardView, ConfirmGlobalBanView, AlreadyBannedView, ConfirmGlobalUnbanView, LookupPaginatorView, KeywordPaginatorView, TestCurrentRegexModal, ConfirmMassBanView, ConfirmMassKickView, ConfirmRegexEditView
 from utils.checks import has_mod_role, federated_ban_block_reason
 from utils.command_helpers import (
-    format_keyword_list, add_keyword_to_list, add_regex_to_list,
-    remove_keyword_from_list, remove_regex_from_list_by_id
+    MISSING_KEYWORDS, add_regex_to_list, change_keyword, format_keyword_list, remove_regex_from_list_by_id,
 )
+from utils.helpers import DISCORD_REQUEST_ERRORS
 from config import logger
 
 if TYPE_CHECKING:
@@ -25,56 +27,48 @@ class ModCommands(commands.Cog):
     def __init__(self, bot: 'AntiScamBot'):
         self.bot = bot
 
-    async def _resolve_user_for_action(self, user_id: int, fallback_name: str | None = None):
-        try:
-            return await self.bot.fetch_user(user_id)
-        except discord.NotFound:
-            user = discord.Object(id=user_id)
-            user.name = fallback_name or f"ID: {user_id}"
-            user.display_avatar = None
-            return user
-        except Exception as e:
-            logger.warning(f"Falling back to bare user object for {user_id}: {e}")
-            user = discord.Object(id=user_id)
-            user.name = fallback_name or f"ID: {user_id}"
-            user.display_avatar = None
-            return user
-
-    async def _unban_whitelisted_user_everywhere(
-        self,
-        user_to_unban: discord.abc.Snowflake,
-        moderator: discord.abc.User,
-    ) -> tuple[int, list[str]]:
-        success_count = 0
-        unbanned_guilds: list[str] = []
-        audit_reason = f"[Whitelist] Unbanned by {moderator.name} after whitelist add."
-
+    async def _unban_whitelisted_user_everywhere(self, user_id, moderator) -> list[str]:
+        unbanned = []
+        user = discord.Object(id=user_id)
+        reason = f"[Whitelist] Unbanned by {moderator.name} after whitelist add."
         for guild_id in self.bot.config.get("federated_guild_ids", []):
             guild = self.bot.get_guild(guild_id)
             if guild is None:
                 continue
-
             try:
-                await guild.fetch_ban(user_to_unban)
+                await guild.unban(user, reason=reason)
             except discord.NotFound:
                 continue
-            except discord.Forbidden:
-                logger.warning(f"Missing permissions to check ban for {user_to_unban.id} in {guild.name}.")
-                continue
-            except Exception as e:
-                logger.error(f"Unexpected error checking ban for {user_to_unban.id} in {guild.name}: {e}", exc_info=True)
-                continue
+            except DISCORD_REQUEST_ERRORS:
+                logger.exception("Could not unban whitelisted user %s in %s", user_id, guild_id)
+            else:
+                unbanned.append(guild.name)
+        return unbanned
 
-            try:
-                await guild.unban(user_to_unban, reason=audit_reason[:512])
-                success_count += 1
-                unbanned_guilds.append(guild.name)
-            except discord.Forbidden:
-                logger.warning(f"Missing permissions to unban whitelisted user {user_to_unban.id} in {guild.name}.")
-            except Exception as e:
-                logger.error(f"Unexpected error unbanning whitelisted user {user_to_unban.id} in {guild.name}: {e}", exc_info=True)
-
-        return success_count, unbanned_guilds
+    async def _confirm_mass_action(self, interaction, ids, reason, view_type, title, description, color):
+        excluded = {interaction.user.id, self.bot.user.id}
+        target_ids = {}
+        invalid = []
+        for token in ids.replace(",", " ").split():
+            user_id = data_manager.parse_user_id(token)
+            if user_id is None:
+                invalid.append(token)
+            elif user_id not in excluded:
+                target_ids[user_id] = None
+        if not target_ids:
+            await interaction.response.send_message("❌ No valid User IDs found in input.", ephemeral=True)
+            return
+        targets = list(target_ids)
+        embed = discord.Embed(title=title, description=description.format(count=len(targets)), color=color)
+        embed.add_field(name="Reason", value=f"```{reason[:1000]}```", inline=False)
+        preview = "\n".join(map(str, targets[:10]))
+        if len(targets) > 10:
+            preview += f"\n…and {len(targets) - 10} more."
+        embed.add_field(name="Targets Preview", value=f"```\n{preview}\n```", inline=False)
+        if invalid:
+            embed.add_field(name="⚠️ Ignored (Invalid)", value=f"`{', '.join(invalid[:5])[:1000]}`", inline=False)
+        view = view_type(self.bot, interaction.user, targets, reason)
+        await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
 
     @app_commands.command(name="stats", description="Displays local and federated ban statistics.")
     @has_mod_role()
@@ -106,6 +100,9 @@ class ModCommands(commands.Cog):
         await interaction.response.defer(ephemeral=True)
 
         keywords_data = await data_manager.load_keywords()
+        if keywords_data is None:
+            await interaction.followup.send(MISSING_KEYWORDS, ephemeral=True)
+            return
         guild_id_str = str(interaction.guild.id)
 
         local_rules = keywords_data.get("per_server_keywords", {}).get(guild_id_str, {})
@@ -123,21 +120,21 @@ class ModCommands(commands.Cog):
     @discord.app_commands.describe(keyword="Example: 'admin' will match 'listadaoadmin' or 'admin123'.")
     async def add_username_keyword_substring(self, interaction: discord.Interaction, keyword: str):
         await interaction.response.defer(ephemeral=True)
-        await add_keyword_to_list(interaction, keyword, "username_keywords", "substring")
+        await change_keyword(interaction, keyword, "username_keywords", "substring", add=True)
 
     @app_commands.command(name="add-name-keyword-smart", description="Precise name keyword (avoids false positives: 'mod' in 'mod123' not 'modern').")
     @has_mod_role()
     @discord.app_commands.describe(keyword="Example: 'mod' will match 'mod123' but IGNORE 'modern'.")
     async def add_username_keyword_smart(self, interaction: discord.Interaction, keyword: str):
         await interaction.response.defer(ephemeral=True)
-        await add_keyword_to_list(interaction, keyword, "username_keywords", "smart")
+        await change_keyword(interaction, keyword, "username_keywords", "smart", add=True)
 
     @app_commands.command(name="add-bio-msg-keyword", description="Keyword for screening user bios and messages.")
     @has_mod_role()
     @discord.app_commands.describe(keyword="The keyword or phrase to add (e.g., 'dm me for help').")
     async def add_bio_keyword(self, interaction: discord.Interaction, keyword: str):
         await interaction.response.defer(ephemeral=True)
-        await add_keyword_to_list(interaction, keyword, "bio_and_message_keywords", "simple_keywords")
+        await change_keyword(interaction, keyword, "bio_and_message_keywords", "simple_keywords", add=True)
 
     @app_commands.command(name="test-new-regex", description="Tests a new regex pattern against sample text using a pop-up form.")
     @has_mod_role()
@@ -149,7 +146,7 @@ class ModCommands(commands.Cog):
             await interaction.response.send_message(f"❌ **Invalid Regex:** That pattern is not valid.\n`{e}`", ephemeral=True)
             return
 
-        modal = RegexTestModal(pattern=pattern, compiled_regex=compiled_regex)
+        modal = RegexTestModal(compiled_regex)
         await interaction.response.send_modal(modal)
 
     @app_commands.command(name="test-current-regex", description="Tests sample text against all current regex patterns using a pop-up box.")
@@ -170,21 +167,21 @@ class ModCommands(commands.Cog):
     @discord.app_commands.describe(keyword="The exact keyword to remove.")
     async def remove_username_keyword_substring(self, interaction: discord.Interaction, keyword: str):
         await interaction.response.defer(ephemeral=True)
-        await remove_keyword_from_list(interaction, keyword, "username_keywords", "substring")
+        await change_keyword(interaction, keyword, "username_keywords", "substring", add=False)
 
     @app_commands.command(name="rm-name-keyword-smart", description="Removes a SMART keyword from this server's local list.")
     @has_mod_role()
     @discord.app_commands.describe(keyword="The exact keyword to remove.")
     async def remove_username_keyword_smart(self, interaction: discord.Interaction, keyword: str):
         await interaction.response.defer(ephemeral=True)
-        await remove_keyword_from_list(interaction, keyword, "username_keywords", "smart")
+        await change_keyword(interaction, keyword, "username_keywords", "smart", add=False)
 
     @app_commands.command(name="rm-bio-msg-keyword", description="Removes a keyword from this server's local bio/message list.")
     @has_mod_role()
     @discord.app_commands.describe(keyword="The exact keyword or phrase to remove.")
     async def remove_bio_keyword(self, interaction: discord.Interaction, keyword: str):
         await interaction.response.defer(ephemeral=True)
-        await remove_keyword_from_list(interaction, keyword, "bio_and_message_keywords", "simple_keywords")
+        await change_keyword(interaction, keyword, "bio_and_message_keywords", "simple_keywords", add=False)
 
     @app_commands.command(name="rm-regex-by-id", description="Removes a regex from the local list by its ID from /list-keywords.")
     @has_mod_role()
@@ -197,47 +194,7 @@ class ModCommands(commands.Cog):
     @has_mod_role()
     @discord.app_commands.describe(index="The numerical ID of the regex pattern to edit.", pattern="The new regex pattern.")
     async def edit_local_regex_by_id(self, interaction: discord.Interaction, index: int, pattern: str):
-        await interaction.response.defer(ephemeral=True)
-
-        if index <= 0:
-            await interaction.followup.send("❌ Index must be a positive number. Use `/list-keywords` to find the correct ID.")
-            return
-
-        try:
-            re.compile(pattern)
-        except re.error as e:
-            await interaction.followup.send(f"❌ **Invalid Regex:** That pattern is not valid.\n`{e}`\nPlease test your pattern with `/test-regex` first.")
-            return
-
-        keywords_data = await data_manager.load_keywords()
-        guild_id_str = str(interaction.guild.id)
-        target_list = keywords_data.get("per_server_keywords", {}).get(guild_id_str, {}).get("bio_and_message_keywords", {}).get("regex_patterns", [])
-        real_index = index - 1
-
-        if not target_list or not (0 <= real_index < len(target_list)):
-            await interaction.followup.send(f"❌ Invalid ID **`{index}`**. There is no regex pattern with that ID in the local list. Use `/list-keywords` to see available IDs.")
-            return
-
-        old_pattern = target_list[real_index]
-        if pattern == old_pattern:
-            await interaction.followup.send("ℹ️ The new regex is identical to the current entry. No changes were made.")
-            return
-
-        if pattern in target_list:
-            await interaction.followup.send("⚠️ That regex pattern already exists in the local list under a different ID. No changes were made.")
-            return
-
-        embed = discord.Embed(
-            title="Confirm Regex Edit",
-            description="Please confirm you want to replace this regex pattern.",
-            color=discord.Color.orange()
-        )
-        embed.add_field(name="ID", value=f"`{index}`", inline=True)
-        embed.add_field(name="Old Pattern", value=f"`{old_pattern}`", inline=False)
-        embed.add_field(name="New Pattern", value=f"`{pattern}`", inline=False)
-
-        view = ConfirmRegexEditView(author=interaction.user, index=index, new_pattern=pattern, is_global=False)
-        await interaction.followup.send(embed=embed, view=view, ephemeral=True)
+        await ConfirmRegexEditView.prompt(interaction, interaction.guild.id, index, pattern)
 
     @app_commands.command(name="scanallmembers", description="Retroactively scans all server members against the screening list.")
     @has_mod_role()
@@ -246,12 +203,19 @@ class ModCommands(commands.Cog):
             await interaction.response.send_message("❌ A scan is already in progress for this server.", ephemeral=True)
             return
         member_count = interaction.guild.member_count
-        view = ConfirmScanView(author=interaction.user)
-        await interaction.response.send_message(f"⚠️ **Are you sure?**\nThis will scan all **{member_count}** members...", view=view, ephemeral=True)
+        view = ConfirmRunView(interaction.user, "Scan", "✅ Starting scan. Progress will appear below.")
+        await interaction.response.send_message(
+            f"Scan all **{member_count}** members?", view=view, ephemeral=True,
+        )
         await view.wait()
         if view.value is True:
-            scan_task = self.bot.loop.create_task(screening_handler.run_full_scan(self.bot, interaction))
-            self.bot.active_scans[interaction.guild.id] = scan_task
+            guild_id = interaction.guild.id
+            if guild_id in self.bot.active_scans:
+                await interaction.edit_original_response(content="A scan is already in progress for this server.", view=None)
+                return
+            task = asyncio.create_task(screening_handler.run_full_scan(self.bot, interaction))
+            self.bot.active_scans[guild_id] = task
+            task.add_done_callback(lambda _: self.bot.active_scans.pop(guild_id))
         elif view.value is None:
             try:
                 await interaction.edit_original_response(content="Scan timed out.", view=None)
@@ -339,63 +303,13 @@ class ModCommands(commands.Cog):
             return
 
         welcome_embed = discord.Embed(
-            title="👋 Welcome to the Antiscam Federation",
+            title="Onboard Server",
             description=(
-                "The bot screens new members, messages, and bios against a shared threat database."
+                f"Apply the federation’s **{ban_count}** historical ban records. "
+                "Onboarding skips existing bans and recorded local unbans. You can resume from saved progress."
             ),
-            color=discord.Color.blue()
+            color=discord.Color.blue(),
         )
-
-        welcome_embed.add_field(
-            name="🛠️ Moderator Commands Available to You",
-            value=(
-                "As a whitelisted moderator, you have access to several slash commands:\n"
-                "• Add and remove keywords to manage this server's custom keyword list.\n"
-                "• Add, remove, edit, and test regex to manage and test regex filters.\n"
-                "• List keywords to see all active global and local keywords.\n"
-                "• Global ban and unban to manually ban or unban a known scammer across all federated servers.\n"
-                "• Lookup to search the federated ban list for a user ID or name.\n"
-                "• Scan all members to retroactively scan the server against the ban list.\n"
-                "• Stats to view this server's ban statistics."
-            ),
-            inline=False
-        )
-
-        welcome_embed.add_field(
-            name="⚙️ Server Configuration",
-            value=(
-                "You can request changes to this server's config by using the `/contact-maintainer` command:\n"
-                "• **Automation Level**: Full automation, suggest only, or off.\n"
-                "• **Alert & Notice Channels**: Specific channels for different types of notifications.\n"
-                "• **Timeout Duration**: How long flagged users are timed out for pending review.\n"
-                "• **Message Deletion Days**: How many days of a user's message history are purged on ban.\n"
-                "• **Whitelisted Roles**: Mod roles and other roles that should be exempt from all screening."
-            ),
-            inline=False
-        )
-    
-        welcome_embed.add_field(
-            name="❗️ A Note on Federation",
-            value=(
-                "A certain level of trust is expected among federated servers, as many actions are shared and propagated to all member servers."
-            ),
-            inline=False
-        )
-
-        welcome_embed.add_field(
-            name="🚀 Next Step: Onboarding Sync",
-            value=(
-                "I will apply historical bans from the master list, skipping existing bans and recorded local unbans. Progress is saved so incomplete runs can resume.\n\n"
-                "Click **Begin / Resume Onboarding** to continue, or **Cancel** to leave it for later."
-            ),
-            inline=False
-        )
-        welcome_embed.add_field(
-            name="Bans to Apply",
-            value=f"**`{ban_count}`** historical records; existing bans and local exceptions are skipped.",
-            inline=False
-        )
-        welcome_embed.set_footer(text="Progress is saved. Completed entries and local unbans are not replayed on resume.")
         if counts:
             welcome_embed.add_field(name="Saved Progress", value="\n".join(f"{key}: {value}" for key, value in counts.items()), inline=False)
 
@@ -409,49 +323,11 @@ class ModCommands(commands.Cog):
     )
     @has_mod_role()
     async def mass_kick(self, interaction: discord.Interaction, user_ids: str, reason: str):
-        # 1. Parse IDs from string (Same logic as mass-ban)
-        clean_ids = user_ids.replace(',', ' ').replace('\n', ' ').split()
-        
-        target_ids = []
-        invalid_ids = []
-
-        for item in clean_ids:
-            if item.isdigit():
-                uid = int(item)
-                # Safety checks
-                if uid == interaction.user.id or uid == self.bot.user.id:
-                    continue 
-                target_ids.append(uid)
-            else:
-                invalid_ids.append(item)
-
-        target_ids = list(set(target_ids))
-
-        if not target_ids:
-            await interaction.response.send_message("❌ No valid User IDs found in input.", ephemeral=True)
-            return
-
-        # 2. Construct Confirmation Embed
-        confirm_embed = discord.Embed(
-            title="⚠️ Confirm Mass Kick",
-            description=f"You are about to kick **{len(target_ids)}** users from **{interaction.guild.name}**.\n\n*Note: This is a local action only. It will not ban them or affect other servers.*",
-            color=discord.Color.dark_gold()
+        await self._confirm_mass_action(
+            interaction, user_ids, reason, ConfirmMassKickView, "⚠️ Confirm Mass Kick",
+            "Kick **{count}** users from this server?", discord.Color.dark_gold(),
         )
-        confirm_embed.add_field(name="Reason", value=f"```{reason}```", inline=False)
-        
-        preview_ids = "\n".join([str(uid) for uid in target_ids[:10]])
-        if len(target_ids) > 10:
-            preview_ids += f"\n...and {len(target_ids)-10} more."
-        
-        confirm_embed.add_field(name="Targets Preview", value=f"```\n{preview_ids}\n```", inline=False)
 
-        if invalid_ids:
-            confirm_embed.add_field(name="⚠️ Ignored (Invalid)", value=f"`{', '.join(invalid_ids[:5])}`", inline=False)
-
-        # 3. Send View
-        view = ConfirmMassKickView(self.bot, interaction.user, target_ids, reason)
-        await interaction.response.send_message(embed=confirm_embed, view=view, ephemeral=True)
-        
     @app_commands.command(name="mass-ban", description="Bans multiple users by ID. Separate IDs with spaces.")
     @app_commands.describe(
         user_ids="List of User IDs separated by spaces (e.g. 12345 67890 112233).",
@@ -459,62 +335,20 @@ class ModCommands(commands.Cog):
     )
     @has_mod_role()
     async def mass_ban(self, interaction: discord.Interaction, user_ids: str, reason: str):
-        # 1. Parse IDs from string
-        # Replace commas/newlines with spaces, then split
-        clean_ids = user_ids.replace(',', ' ').replace('\n', ' ').split()
-        
-        target_ids = []
-        invalid_ids = []
-
-        for item in clean_ids:
-            if item.isdigit():
-                uid = int(item)
-                # Safety checks
-                if uid == interaction.user.id or uid == self.bot.user.id:
-                    continue 
-                target_ids.append(uid)
-            else:
-                invalid_ids.append(item)
-
-        # Remove duplicates
-        target_ids = list(set(target_ids))
-
-        if not target_ids:
-            await interaction.response.send_message("❌ No valid User IDs found in input.", ephemeral=True)
-            return
-
-        # 2. Construct Confirmation Embed
-        confirm_embed = discord.Embed(
-            title="⚠️ Confirm Mass Ban",
-            description=f"You are about to globally ban **{len(target_ids)}** users.",
-            color=discord.Color.dark_orange()
+        await self._confirm_mass_action(
+            interaction, user_ids, reason, ConfirmMassBanView, "⚠️ Confirm Mass Ban",
+            "Ban **{count}** users across the federation?", discord.Color.dark_orange(),
         )
-        confirm_embed.add_field(name="Reason", value=f"```{reason}```", inline=False)
-        
-        # Show a preview of IDs (first 10)
-        preview_ids = "\n".join([str(uid) for uid in target_ids[:10]])
-        if len(target_ids) > 10:
-            preview_ids += f"\n...and {len(target_ids)-10} more."
-        
-        confirm_embed.add_field(name="Targets Preview", value=f"```\n{preview_ids}\n```", inline=False)
-
-        if invalid_ids:
-            confirm_embed.add_field(name="⚠️ Ignored (Invalid)", value=f"`{', '.join(invalid_ids[:5])}`", inline=False)
-
-        # 3. Send View
-        view = ConfirmMassBanView(self.bot, interaction.user, target_ids, reason)
-        await interaction.response.send_message(embed=confirm_embed, view=view, ephemeral=True)
 
     @app_commands.command(name="global-ban", description="Proactively bans a user by ID across all federated servers.")
     @has_mod_role()
     @discord.app_commands.describe(user_id="The Discord User ID of the person to ban.", reason="The reason for the ban. This will be shown in all federated alerts.")
     async def global_ban(self, interaction: discord.Interaction, user_id: str, reason: str):
         await interaction.response.defer(ephemeral=True)
-        if not user_id.isdigit():
+        if (target_user_id := data_manager.parse_user_id(user_id)) is None:
             await interaction.followup.send("❌ **Invalid ID:** Please provide a valid Discord User ID (numbers only).", ephemeral=True)
             return
     
-        target_user_id = int(user_id)
 
         if target_user_id == interaction.user.id:
             await interaction.followup.send("❌ You cannot ban yourself.", ephemeral=True)
@@ -539,7 +373,7 @@ class ModCommands(commands.Cog):
             await interaction.followup.send(f"❌ **Action Prohibited:** {blocked}", ephemeral=True)
             return
 
-        existing_ban = await data_manager.db_get_ban(user_id)
+        existing_ban = await data_manager.db_get_ban(target_user_id)
         if existing_ban:
             # existing_ban is a dictionary, so we can access keys like before
             response_text = (
@@ -571,14 +405,13 @@ class ModCommands(commands.Cog):
     async def global_unban(self, interaction: discord.Interaction, user_id: str, reason: str):
         await interaction.response.defer(ephemeral=True)
 
-        if not user_id.isdigit():
+        if (target_user_id := data_manager.parse_user_id(user_id)) is None:
             await interaction.followup.send("❌ **Invalid ID:** Please provide a valid Discord User ID.", ephemeral=True)
             return
         
-        target_user_id = int(user_id)
 
         # Safety check: Is the user actually on the ban list?
-        existing_ban = await data_manager.db_get_ban(user_id)
+        existing_ban = await data_manager.db_get_ban(target_user_id)
         if not existing_ban:
             await interaction.followup.send(
                 f"ℹ️ **Action Not Needed:** The user with ID `{user_id}` is not on the master federated ban list.",
@@ -623,30 +456,21 @@ class ModCommands(commands.Cog):
     @app_commands.describe(user_id="The Discord User ID to whitelist.")
     @has_mod_role()
     async def whitelist_add(self, interaction: discord.Interaction, user_id: str):
-        if not user_id.isdigit():
+        if (target_user_id := data_manager.parse_user_id(user_id)) is None:
             await interaction.response.send_message("❌ **Invalid ID:** Please provide a valid Discord User ID.", ephemeral=True)
             return
 
-        target_user_id = int(user_id)
         if target_user_id == self.bot.user.id:
             await interaction.response.send_message("❌ **Action Prohibited:** I cannot whitelist myself.", ephemeral=True)
             return
 
         await interaction.response.defer(ephemeral=True)
 
-        existing_ban = await data_manager.db_get_ban(target_user_id)
-        fallback_name = existing_ban.get("username") if existing_ban else None
-        user_to_whitelist = await self._resolve_user_for_action(target_user_id, fallback_name=fallback_name)
-
-        added = await data_manager.add_whitelisted_user_id(target_user_id)
+        added = await data_manager.set_whitelisted_user(target_user_id, enabled=True)
         self.bot.config = data_manager.load_federation_config()
-
-        removed_from_master_list = False
-        if existing_ban:
-            await data_manager.db_remove_ban(target_user_id)
-            removed_from_master_list = True
-
-        unban_count, unbanned_guilds = await self._unban_whitelisted_user_everywhere(user_to_whitelist, interaction.user)
+        removed_from_master_list = await data_manager.db_remove_ban(target_user_id)
+        unbanned_guilds = await self._unban_whitelisted_user_everywhere(target_user_id, interaction.user)
+        unban_count = len(unbanned_guilds)
 
         logger.info(
             f"Moderator {interaction.user.name} added {target_user_id} to the global whitelist. "
@@ -668,14 +492,13 @@ class ModCommands(commands.Cog):
     @app_commands.describe(user_id="The Discord User ID to remove from the whitelist.")
     @has_mod_role()
     async def whitelist_remove(self, interaction: discord.Interaction, user_id: str):
-        if not user_id.isdigit():
+        if (target_user_id := data_manager.parse_user_id(user_id)) is None:
             await interaction.response.send_message("❌ **Invalid ID:** Please provide a valid Discord User ID.", ephemeral=True)
             return
 
-        target_user_id = int(user_id)
         await interaction.response.defer(ephemeral=True)
 
-        removed = await data_manager.remove_whitelisted_user_id(target_user_id)
+        removed = await data_manager.set_whitelisted_user(target_user_id, enabled=False)
         self.bot.config = data_manager.load_federation_config()
 
         if removed:
@@ -697,16 +520,13 @@ class ModCommands(commands.Cog):
     async def lookup(self, interaction: discord.Interaction, query: str):
         await interaction.response.defer()
 
-        total_bans = await data_manager.db_get_ban_count()
-        if not total_bans:
-            await interaction.followup.send("The federated ban list is currently empty.", ephemeral=True)
-            return
-
         query = query.strip()
         view = LookupPaginatorView(author=interaction.user, query=query)
         initial_embed = await view.create_embed()
         if not view.results:
-            await interaction.followup.send(f"No records found matching your query: `{query[:200]}`", ephemeral=True)
+            message = (f"No records found matching your query: `{query[:200]}`" if await data_manager.db_get_ban_count()
+                       else "The federated ban list is currently empty.")
+            await interaction.followup.send(message, ephemeral=True)
             return
         await interaction.followup.send(embed=initial_embed, view=view, allowed_mentions=discord.AllowedMentions.none())
 
