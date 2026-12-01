@@ -1,6 +1,5 @@
 """Offline regressions: Discord/Gemini are mocked; storage lives in temporary directories."""
 import asyncio
-from collections import deque
 from datetime import datetime, timedelta, timezone
 import os
 from pathlib import Path
@@ -38,9 +37,10 @@ def interaction(uid=111):
     embed.add_field(name="Status", value="Awaiting review")
     bot = NS(config={"federated_guild_ids": [1], "moderator_roles_per_guild": {"1": [9]}},
              pending_ai_actions={}, get_user=lambda value: member(value))
-    guild = NS(id=1, name="Test", get_member=lambda value: member(value),
+    actor = NS(id=5, name="Mod", mention="<@5>", roles=[NS(id=9)])
+    guild = NS(id=1, name="Test", get_member=lambda value: actor if value == actor.id else member(value),
                fetch_ban=AsyncMock(), unban=AsyncMock(), ban=AsyncMock())
-    return NS(client=bot, guild=guild, user=NS(id=5, name="Mod", mention="<@5>", roles=[NS(id=9)]),
+    return NS(client=bot, guild=guild, user=actor,
               message=NS(id=uid+1000, embeds=[embed], edit=AsyncMock(), delete=AsyncMock()),
               response=NS(defer=AsyncMock(), send_message=AsyncMock(), is_done=lambda: True),
               followup=NS(send=AsyncMock(), edit_message=AsyncMock()), edit_original_response=AsyncMock())
@@ -79,7 +79,10 @@ class AlertTests(unittest.IsolatedAsyncioTestCase):
             (FederatedUnbanAlertView, "reban_button", "ban"),
         ):
             view = view_type()
-            with patch.object(dm, "record_onboarding_unban", new_callable=AsyncMock) as exclusion:
+            with (
+                patch.object(dm, "record_onboarding_unban", new_callable=AsyncMock) as exclusion,
+                patch.object(dm, "db_resolve_pending_unban", new_callable=AsyncMock) as resolved,
+            ):
                 for uid in (111, 222):
                     event = interaction(uid)
                     await getattr(view, button_name).callback(event)
@@ -87,6 +90,7 @@ class AlertTests(unittest.IsolatedAsyncioTestCase):
                     self.assertFalse(getattr(view, button_name).disabled)
                 if action == "unban":
                     self.assertEqual(exclusion.await_count, 2)
+                self.assertEqual(resolved.await_count, 2)
 
     async def test_screening_ban_uses_federation_and_reports_partial_failure(self):
         event = interaction()
@@ -121,13 +125,6 @@ class FederationTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(result.complete)
         self.assertEqual(save.await_args.args, (1, {1}))
 
-    async def test_whitelist_blocks_storage_and_propagation(self):
-        bot = NS(config={"whitelisted_user_ids": [111]})
-        with patch.object(dm, "db_add_ban", new_callable=AsyncMock) as add:
-            result = await process_federated_ban(bot, NS(id=1), member(), member(5), "test", {})
-        add.assert_not_awaited()
-        self.assertIsNotNone(result.skipped)
-
     async def test_protected_targets_rechecked_at_execution(self):
         guild = NS(id=1, name="Test", fetch_member=AsyncMock(return_value=NS(roles=[NS(id=9)])))
         bot = NS(config={"federated_guild_ids": [1], "moderator_roles_per_guild": {"1": [9]}, "bot_owner_id": 111},
@@ -143,7 +140,7 @@ class FederationTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_departed_guild_does_not_block_active_federation(self):
         from utils.checks import federated_ban_block_reason
-        guild = NS(id=1, name="Active", fetch_member=AsyncMock(side_effect=http_error()))
+        guild = NS(id=1, name="Active", get_member=lambda _: None, fetch_member=AsyncMock(side_effect=http_error()))
         bot = NS(config={"federated_guild_ids": [1, 2], "moderator_roles_per_guild": {"1": [9], "2": [10]}},
                  get_guild=lambda gid: guild if gid == 1 else None)
         self.assertIsNone(await federated_ban_block_reason(bot, member(), member(5)))
@@ -151,28 +148,13 @@ class FederationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("moderators", await federated_ban_block_reason(bot, member(), member(5)))
 
     async def test_failed_protected_target_lookup_cannot_authorize_ban(self):
-        guild = NS(id=1, name="Test", fetch_member=AsyncMock(side_effect=http_error(403, 50013)))
+        guild = NS(id=1, name="Test", get_member=lambda _: None, fetch_member=AsyncMock(side_effect=http_error(403, 50013)))
         bot = NS(config={"federated_guild_ids": [1], "moderator_roles_per_guild": {"1": [9]}},
                  get_guild=lambda _: guild)
         with patch.object(dm, "db_add_ban", new_callable=AsyncMock) as add:
             result = await process_federated_ban(bot, guild, member(), member(5), "test", {})
         self.assertIn("Could not verify", result.skipped)
         add.assert_not_awaited()
-
-    async def test_old_alert_cannot_ban_a_newly_protected_moderator(self):
-        event = interaction()
-        event.guild.fetch_member = AsyncMock(return_value=NS(roles=[NS(id=9)]))
-        event.client.get_guild = lambda _: event.guild
-        with patch.object(dm, "db_add_ban", new_callable=AsyncMock) as add:
-            await ScreeningView().ban_button.callback(event)
-        add.assert_not_awaited()
-        event.guild.ban.assert_not_awaited()
-        update = event.followup.edit_message.await_args.kwargs
-        status = next(field.value for field in update["embed"].fields if field.name == "Status")
-        self.assertIn("moderators", status)
-        self.assertIn("Skipped", status)
-        self.assertFalse(update["view"].ban_button.disabled)
-
 
 class AiTests(unittest.IsolatedAsyncioTestCase):
     def bot(self):
@@ -280,15 +262,12 @@ class ScreeningTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(text=text):
                 self.assertTrue(screening.check_text_for_keywords(text, rules))
 
-    def test_cache_cleanup_keeps_recent_activity(self):
+    def test_cache_cleanup_keeps_recent_bio_checks(self):
         now = datetime.now(timezone.utc)
         old = now - timedelta(minutes=10)
-        bot = NS(config={}, bio_check_cache={(1, 1): old, (1, 2): now},
-                 message_history={1: {1: deque([(old, 1)]), 2: deque([(old, 1), (now, 2)])}, 2: {3: deque()}})
+        bot = NS(bio_check_cache={(1, 1): old, (1, 2): now}, message_history={})
         screening.prune_screening_caches(bot)
         self.assertEqual(set(bot.bio_check_cache), {(1, 2)})
-        self.assertEqual(set(bot.message_history), {1})
-        self.assertEqual(list(bot.message_history[1][2]), [(now, 2)])
 
     async def test_partner_checks_share_concurrency_limit(self):
         current = peak = 0
@@ -302,10 +281,13 @@ class ScreeningTests(unittest.IsolatedAsyncioTestCase):
         guilds = {i: NS(id=i, name=str(i), fetch_ban=fetch) for i in range(2, 7)}
         bot = NS(config={"federated_guild_ids": list(range(1, 7))}, get_guild=guilds.get,
                  screening_semaphore=asyncio.Semaphore(2))
-        with patch.object(dm, "db_get_ban", new_callable=AsyncMock, return_value=None):
+        with (
+            patch.object(dm, "db_get_ban", new_callable=AsyncMock, return_value=None),
+            patch.object(dm, "db_pending_unban_guild_ids", new_callable=AsyncMock, return_value=set()),
+        ):
             results = await asyncio.gather(*(screening.screen_member(bot, member(uid), {}) for uid in (111, 222)))
         self.assertEqual(peak, 2)
-        self.assertTrue(all(result and result.partner_ban_reason for result in results))
+        self.assertTrue(all(result and result.partner_bans for result in results))
 
 
 class StorageTests(unittest.IsolatedAsyncioTestCase):
@@ -340,22 +322,13 @@ class StorageTests(unittest.IsolatedAsyncioTestCase):
         Path(dm.GLOBAL_CONFIG_FILE).write_text("federated_guild_ids: [1]\n")
         first = dm.load_federation_config()
         keywords = await dm.load_keywords()
-        with patch.object(dm, "_compute_yaml_mtime", side_effect=AssertionError("hot path I/O")), \
+        with patch.object(dm, "_read_config_bytes", side_effect=AssertionError("hot path I/O")), \
              patch.object(dm, "ensure_runtime_dirs", side_effect=AssertionError("hot path I/O")):
             self.assertIs(dm.load_federation_config(), first)
             self.assertIs(await dm.load_keywords(), keywords)
         Path(dm.GLOBAL_CONFIG_FILE).write_text("federated_guild_ids: [2]\n")
         self.assertEqual(dm.load_federation_config()["federated_guild_ids"], [1])
         self.assertEqual(dm.load_federation_config(refresh=True)["federated_guild_ids"], [2])
-
-    async def test_file_removal_changes_config_revision(self):
-        Path(dm.GLOBAL_CONFIG_FILE).write_text("{}")
-        server = Path(dm.SERVERS_CONFIG_DIR)/"1.yaml"
-        server.write_text("guild_id: 1")
-        os.utime(server, (1, 1))
-        before = dm._compute_yaml_mtime()
-        server.unlink()
-        self.assertNotEqual(before, dm._compute_yaml_mtime())
 
     async def test_onboarding_retries_only_failed_and_preserves_local_unbans(self):
         await self.add_bans(111, 222, 333)
@@ -396,7 +369,8 @@ class StorageTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([call.args[0].id for call in self.guild.ban.await_args_list], [222])
         self.assertEqual(await dm.get_onboarding_review_ids(1), ["111"])
         # Existing local-unban tool can resolve an ambiguous action safely.
-        await dm.record_onboarding_unban(1, 111)
+        async with dm.ban_action_lock(111):
+            await dm.record_onboarding_unban(1, 111)
         counts = await run_onboarding(self.bot, self.guild, AsyncMock())
         self.assertEqual(counts, {"applied": 1, "skipped": 1})
         self.assertEqual((await dm.load_sync_status())["synced_guild_ids"], [1])
@@ -518,12 +492,13 @@ class StorageTests(unittest.IsolatedAsyncioTestCase):
         self.guild.unban = AsyncMock(side_effect=unban)
         self.bot.config["federated_guild_ids"] = [1]
         self.bot.get_guild = lambda _: self.guild
-        original_remove = dm.db_remove_ban
-        async def remove(uid):
-            removing.set()
-            return await original_remove(uid)
+        original_lock = dm.ban_action_lock
+        def lock(uid):
+            if started.is_set():
+                removing.set()
+            return original_lock(uid)
         with patch.object(dm, "update_fed_stats", new_callable=AsyncMock), \
-             patch.object(dm, "db_remove_ban", side_effect=remove):
+             patch.object(dm, "ban_action_lock", side_effect=lock):
             onboarding = asyncio.create_task(run_onboarding(self.bot, self.guild, AsyncMock()))
             await asyncio.wait_for(started.wait(), 2)
             reversal = asyncio.create_task(process_federated_unban(self.bot, self.guild, member(), member(5), "test", True))

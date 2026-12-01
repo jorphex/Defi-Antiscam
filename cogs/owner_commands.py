@@ -126,31 +126,32 @@ class OwnerCommands(commands.Cog):
         await interaction.response.defer(ephemeral=True)
         logger.info(f"OWNER COMMAND: {interaction.user.name} triggered a configuration reload.")
 
-        before_state = data_manager.get_cache_state()
+        previous_config, previous_keywords = data_manager.get_cache_revisions()
 
-        config = data_manager.load_federation_config(refresh=True)
-        keywords = await data_manager.load_keywords(refresh=True)
-        if not config or keywords is None:
-            await interaction.followup.send("❌ **Failed to reload.** Check logs for errors with config or keyword files.")
+        config, keywords, _ = await data_manager.reload_config()
+        reloaded_at = datetime.now(timezone.utc)
+        if config is not None:
+            self.bot.config = config
+            self.bot.last_config_reload_at = reloaded_at
+        if keywords is not None:
+            self.bot.last_keywords_reload_at = reloaded_at
+        if config is None or keywords is None:
+            await interaction.followup.send("❌ **Could not reload all config files.** Check the bot's logs.")
             return
 
-        self.bot.config = config
         self.bot.scam_server_ids = data_manager.load_scam_servers()
         self.bot.system_prompt = data_manager.load_system_prompt()
-        self.bot.suspicious_identity_tags = keywords.get("global_keywords", {}).get("suspicious_identity_tags", [])
+        identity_tags = keywords.get("global_keywords", {}).get("suspicious_identity_tags", [])
 
-        after_state = data_manager.get_cache_state()
-        config_changed = before_state["config"] != after_state["config"]
-        keywords_changed = before_state["keywords"] != after_state["keywords"]
-        self.bot.last_config_reload_at = self.bot.last_keywords_reload_at = datetime.now(timezone.utc)
+        active_config, active_keywords = data_manager.get_cache_revisions()
 
         await interaction.followup.send(
             f"✅ **Config, keywords, and threat lists reloaded successfully.**\n"
             f"Now managing **{len(self.bot.config.get('federated_guild_ids', []))}** federated servers.\n"
             f"Loaded **{len(self.bot.scam_server_ids)}** known scam server IDs.\n"
-            f"Loaded **{len(self.bot.suspicious_identity_tags)}** suspicious identity tags.\n"
-            f"Config source: **{after_state['config']['source'] or 'unknown'}** (changed: **{config_changed}**)\n"
-            f"Keywords source: **{after_state['keywords']['source'] or 'unknown'}** (changed: **{keywords_changed}**)"
+            f"Loaded **{len(identity_tags)}** suspicious identity tags.\n"
+            f"Config source: **{active_config[1] or 'unknown'}** (changed: **{active_config != previous_config}**)\n"
+            f"Keywords source: **{active_keywords[1] or 'unknown'}** (changed: **{active_keywords != previous_keywords}**)"
         )
 
     @app_commands.command(name="zconfig-status", description="[Owner Only] Shows config/keywords cache status.")

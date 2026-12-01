@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING
 from utils.helpers import (
     DISCORD_REQUEST_ERRORS, get_timeout_minutes_for_guild, get_delete_days_for_guild, truncate_audit_reason,
 )
-from utils.text_filters import check_text_for_keywords
+from utils.text_filters import check_text_for_keywords, has_text_rules
 import data_manager
 from config import logger
 import llm_handler
@@ -36,13 +36,21 @@ def should_screen_member(bot: 'AntiScamBot', member: discord.Member) -> bool:
     return not any(role.id in exempt_roles for role in member.roles)
 
 
+@dataclass(frozen=True)
+class PartnerBan:
+    guild_id: int
+    guild_name: str
+    reason: str
+
+
 @dataclass
 class ScreeningResult:
     embed: discord.Embed
     reason: str
     content_type: str
     content: str
-    partner_ban_reason: str | None = None
+    master_ban: dict | None = None
+    partner_bans: tuple[PartnerBan, ...] = ()
 
 
 def _member_names(
@@ -53,14 +61,22 @@ def _member_names(
     return user.name, user.global_name, member.nick
 
 
+def _member_profile_evidence(member: discord.Member) -> tuple:
+    badge = member.primary_guild
+    return _member_names(member), badge.id, badge.tag, badge.identity_enabled, getattr(member, "bio", None)
+
+
+def _guild_rules(keywords: dict, guild_id: int) -> tuple[dict, dict]:
+    return keywords.get("per_server_keywords", {}).get(str(guild_id), {}), keywords.get("global_keywords", {})
+
+
 def get_member_name_triggers(
     member: discord.Member,
     keywords_data: dict,
     profile: discord.abc.User | None = None,
 ) -> list[str]:
     """Check every Discord name field against local and global username rules."""
-    local_rules = keywords_data.get("per_server_keywords", {}).get(str(member.guild.id), {})
-    global_rules = keywords_data.get("global_keywords", {})
+    local_rules, global_rules = _guild_rules(keywords_data, member.guild.id)
 
     triggered_keywords = []
     for name in filter(None, dict.fromkeys(_member_names(member, profile))):
@@ -70,8 +86,7 @@ def get_member_name_triggers(
 
 
 def _content_triggers(text: str, guild_id: int, keywords: dict) -> list[str]:
-    local = keywords.get("per_server_keywords", {}).get(str(guild_id), {})
-    global_rules = keywords.get("global_keywords", {})
+    local, global_rules = _guild_rules(keywords, guild_id)
     return [
         hit
         for label, rules in (("Local", local), ("Global", global_rules))
@@ -190,6 +205,56 @@ def prune_screening_caches(bot: 'AntiScamBot') -> None:
             del bot.message_history[guild_id]
 
 
+async def _partner_bans(bot, member, guild_ids) -> tuple[PartnerBan, ...]:
+    async def check_partner(guild_id):
+        if guild_id == member.guild.id:
+            return None
+        guild = bot.get_guild(guild_id)
+        if guild is None:
+            return None
+        async with bot.screening_semaphore:
+            try:
+                entry = await asyncio.wait_for(guild.fetch_ban(member), timeout=10)
+                return PartnerBan(guild_id, guild.name, entry.reason or "No reason provided.")
+            except discord.NotFound:
+                return None
+            except Exception as exc:
+                logger.warning("Error checking ban status for %s in %s: %s", member.id, guild.name, exc)
+                return None
+
+    checked = await asyncio.gather(*(check_partner(guild_id) for guild_id in dict.fromkeys(guild_ids)))
+    bans = tuple(ban for ban in checked if ban is not None)
+    if not bans:
+        return ()
+    pending = await data_manager.db_pending_unban_guild_ids(member.id)
+    return tuple(ban for ban in bans if ban.guild_id not in pending)
+
+
+async def _current_partner_bans(bot, member, previous: tuple[PartnerBan, ...]) -> tuple[PartnerBan, ...]:
+    guild_ids = bot.config.get("federated_guild_ids", [])
+    bans = await _partner_bans(bot, member, (ban.guild_id for ban in previous if ban.guild_id in guild_ids))
+    return tuple(ban for ban in bans if ban.guild_id in bot.config.get("federated_guild_ids", []))
+
+
+def _partner_screening_result(member, bans: tuple[PartnerBan, ...], started_at: datetime) -> ScreeningResult:
+    banned_in_servers = ", ".join(ban.guild_name for ban in bans)
+    reason = truncate_audit_reason(f"Flagged on join: User is banned in partner server(s): {banned_in_servers}.")
+    embed = discord.Embed(
+        title="🚨 User Banned Elsewhere",
+        description=f"**User:** {member.mention} (`{member.id}`)\n"
+                    f"This user is already banned in **{len(bans)}** other federated server(s).",
+        color=discord.Color.red(),
+        timestamp=datetime.now(timezone.utc),
+    )
+    embed.set_author(name=member.name, icon_url=member.display_avatar.url)
+    for ban in bans:
+        embed.add_field(name=f"Banned In: {ban.guild_name}", value=f"```{ban.reason[:1000]}```", inline=False)
+    _add_screening_latency(embed, started_at)
+    result = _member_result(member, embed, reason)
+    result.partner_bans = bans
+    return result
+
+
 async def screen_member(
     bot: 'AntiScamBot',
     member: discord.Member,
@@ -220,45 +285,27 @@ async def screen_member(
 
         _add_screening_latency(embed, screening_started_at)
         
-        return _member_result(member, embed, timeout_reason, bio=bio_excerpt)
+        result = _member_result(member, embed, timeout_reason, bio=bio_excerpt)
+        result.master_ban = ban_data
+        return result
 
-    found_bans = []
-    if not is_whitelisted_user:
-        federated_guild_ids = config.get("federated_guild_ids", [])
-        async def check_partner(other_guild_id):
-            if other_guild_id == member.guild.id:
-                return None
-            other_guild = bot.get_guild(other_guild_id)
-            if not other_guild:
-                return None
-            async with bot.screening_semaphore:
-                try:
-                    entry = await asyncio.wait_for(other_guild.fetch_ban(member), timeout=10)
-                    return {"guild_name": other_guild.name, "reason": entry.reason or "No reason provided."}
-                except discord.NotFound:
-                    return None
-                except Exception as exc:
-                    logger.warning("Error checking ban status for %s in %s: %s", member.id, other_guild.name, exc)
-                    return None
-
-        found_bans = [entry for entry in await asyncio.gather(*(
-            check_partner(guild_id) for guild_id in dict.fromkeys(federated_guild_ids)
-        )) if entry]
+    found_bans = () if is_whitelisted_user else await _partner_bans(bot, member, config.get("federated_guild_ids", []))
 
     if found_bans:
-        banned_in_servers = ", ".join(ban["guild_name"] for ban in found_bans)
-        timeout_reason = truncate_audit_reason(
-            f"Flagged on join: User is banned in partner server(s): {banned_in_servers}."
-        )
-        
-        embed = discord.Embed(title="🚨 User Banned Elsewhere", description=f"**User:** {member.mention} (`{member.id}`)\nThis user is already banned in **{len(found_bans)}** other federated server(s).", color=discord.Color.red(), timestamp=datetime.now(timezone.utc))
-        embed.set_author(name=f"{member.name}", icon_url=member.display_avatar.url)
-        for ban in found_bans:
-            embed.add_field(name=f"Banned In: {ban['guild_name']}", value=f"```{ban['reason'][:1000]}```", inline=False)
-        _add_screening_latency(embed, screening_started_at)
-        result = _member_result(member, embed, timeout_reason)
-        result.partner_ban_reason = f"Banned based on federated status in: {banned_in_servers}"
-        return result
+        return _partner_screening_result(member, found_bans, screening_started_at)
+    return await _screen_member_profile(bot, member, keywords_data, screening_started_at)
+
+
+async def _screen_member_profile(bot, member, keywords_data, screening_started_at) -> ScreeningResult | None:
+    local_rules, global_rules = _guild_rules(keywords_data, member.guild.id)
+    identity_tags = global_rules.get("suspicious_identity_tags", [])
+    scam_server_ids = bot.scam_server_ids
+    if not (scam_server_ids or identity_tags or any(
+        has_text_rules(rules.get(section, {}))
+        for rules in (local_rules, global_rules)
+        for section in ("username_keywords", "bio_and_message_keywords")
+    )):
+        return None
 
     try:
         profile = await bot.fetch_user(member.id)
@@ -268,7 +315,7 @@ async def screen_member(
     # discord.py exposes an inactive default when the primary guild payload is absent.
     identity_source = profile if profile is not None and profile._primary_guild is not None else member
 
-    if timeout_reason := _server_identity_reason(bot, identity_source):
+    if timeout_reason := _server_identity_reason(identity_source.primary_guild, scam_server_ids, identity_tags):
         embed = discord.Embed(
             title="🚨 Flagged User (Malicious Server Badge)",
             description=f"{member.mention} (`{member.id}`)",
@@ -287,6 +334,66 @@ async def screen_member(
         result = _build_keyword_screening_result(member, triggered_keywords, profile, bio)
         _add_screening_latency(result.embed, screening_started_at)
         return result
+
+
+async def screen_current_member(
+    bot: 'AntiScamBot', member: discord.Member, *, verify_membership: bool = False,
+) -> tuple[discord.Member, ScreeningResult] | None:
+    while should_screen_member(bot, member):
+        keywords = await data_manager.load_keywords() or {}
+        config, scam_server_ids = bot.config, bot.scam_server_ids
+        started_at = datetime.now(timezone.utc)
+        result = await screen_member(bot, member, keywords)
+        screened_profile = _member_profile_evidence(member) if result is not None else None
+        if result is not None and verify_membership:
+            cached = member.guild.get_member(member.id)
+            cached_profile = _member_profile_evidence(cached) if cached is not None else None
+            cached_roles = {role.id for role in cached.roles} if cached is not None else set()
+            try:
+                member = await member.guild.fetch_member(member.id)
+            except discord.NotFound:
+                return None
+            except DISCORD_REQUEST_ERRORS:
+                logger.exception("Could not verify membership for flagged join %s in %s", member.id, member.guild.id)
+                return None
+
+        if result is not None and (result.master_ban is not None or result.partner_bans):
+            partner_bans = result.partner_bans
+            async with data_manager.ban_action_lock(member.id):
+                if data_manager.is_user_whitelisted(member.id, bot.config):
+                    continue
+                if result.master_ban is not None and await data_manager.db_get_ban(member.id) != result.master_ban:
+                    continue
+                if partner_bans:
+                    partner_bans = await _current_partner_bans(bot, member, partner_bans)
+            if partner_bans != result.partner_bans:
+                if partner_bans:
+                    result = _partner_screening_result(member, partner_bans, started_at)
+                else:
+                    result = await _screen_member_profile(bot, member, keywords, started_at)
+                    screened_profile = _member_profile_evidence(member)
+
+        if result is None or (result.master_ban is None and not result.partner_bans):
+            if (await data_manager.load_keywords() or {}) != keywords or bot.scam_server_ids != scam_server_ids:
+                continue
+        if bot.config is not config:
+            continue
+        if result is None or not should_screen_member(bot, member):
+            return None
+        if verify_membership:
+            current = member.guild.get_member(member.id)
+            if current is None:
+                if cached is not None:
+                    return None
+            # Only a newly observed exemption supersedes the verified roles.
+            elif ((current is not cached or {role.id for role in current.roles} != cached_roles)
+                  and not should_screen_member(bot, current)):
+                return None
+            elif _member_profile_evidence(current) != cached_profile:
+                member = current
+        if result.master_ban is None and not result.partner_bans and _member_profile_evidence(member) != screened_profile:
+            continue
+        return member, result
 
 
 def screen_message(message: discord.Message, keywords_data: dict) -> ScreeningResult | None:
@@ -355,7 +462,8 @@ async def screen_bio(bot: 'AntiScamBot', message: discord.Message, keywords_data
         except DISCORD_REQUEST_ERRORS:
             logger.warning("Could not fetch the bio of %s", member.id, exc_info=True)
             return None
-    if not bio:
+        keywords_data = await data_manager.load_keywords() or {}
+    if not bio or not should_screen_member(bot, member):
         return None
 
     hits = _content_triggers(bio, member.guild.id, keywords_data)
@@ -378,14 +486,15 @@ async def screen_bio(bot: 'AntiScamBot', message: discord.Message, keywords_data
     return ScreeningResult(embed, reason, "Bio", bio_excerpt)
 
 
-def _server_identity_reason(bot: 'AntiScamBot', profile: discord.Member | discord.User) -> str | None:
-    identity = profile.primary_guild
+def _server_identity_reason(
+    identity: discord.PrimaryGuild, scam_server_ids: list[int], identity_tags: list[str],
+) -> str | None:
     if identity.identity_enabled is False:
         return None
-    if identity.id in bot.scam_server_ids:
+    if identity.id in scam_server_ids:
         return f"User has a server badge from a known scam server (ID: {identity.id})."
     tag = (identity.tag or "").strip()
-    if tag and any(suspicious.lower() in tag.lower() for suspicious in bot.suspicious_identity_tags):
+    if tag and any(suspicious.lower() in tag.lower() for suspicious in identity_tags):
         return f"User has a suspicious server badge tag: '{tag}'."
 
 
@@ -418,10 +527,10 @@ async def enforce_screening(bot, member, result, channel, *, message=None):
     view = ScreeningView()
     settings = llm_handler.get_llm_settings(bot, member.guild.id)
     mode = settings.get("automation_mode", "off")
-    if result.partner_ban_reason and mode == "full":
+    if result.partner_bans and mode == "full":
         alert = await channel.send(embed=embed, view=view)
         task = asyncio.create_task(_ban_partner_member(
-            bot, alert, member, result.partner_ban_reason, settings.get("automation_delay_seconds", 180)
+            bot, alert, member, result.partner_bans, settings.get("automation_delay_seconds", 180)
         ))
         bot.pending_ai_actions[alert.id] = task
     elif mode != "off" and bot.llm_client is not None:
@@ -433,18 +542,28 @@ async def enforce_screening(bot, member, result, channel, *, message=None):
         await channel.send(embed=embed, view=view, allowed_mentions=discord.AllowedMentions(users=[member]))
 
 
-async def _ban_partner_member(bot, alert, member, detail, delay):
+async def _ban_partner_member(bot, alert, member, partner_bans, delay):
     from ui.views import ScreeningView
 
     try:
         await asyncio.sleep(delay)
         alert = await alert.channel.fetch_message(alert.id)
         guild = member.guild
-        if guild.get_member(member.id) is None:
-            return
-        reason = truncate_audit_reason(f"[Automated Action] {detail} | AlertID:{alert.id}")
-        delete_seconds = get_delete_days_for_guild(bot, guild) * 86400
-        await guild.ban(member, reason=reason, delete_message_seconds=delete_seconds)
+        user_id = member.id
+        async with data_manager.ban_action_lock(user_id):
+            current = guild.get_member(user_id)
+            if current is None or data_manager.is_user_whitelisted(user_id, bot.config):
+                return
+            bans = await _current_partner_bans(bot, current, partner_bans)
+            current = guild.get_member(user_id)
+            if (not bans or current is None or not should_screen_member(bot, current)
+                    or data_manager.is_user_whitelisted(user_id, bot.config)
+                    or llm_handler.get_llm_settings(bot, guild.id).get("automation_mode") != "full"):
+                return
+            names = ", ".join(ban.guild_name for ban in bans)
+            reason = truncate_audit_reason(f"[Automated Action] Banned based on federated status in: {names} | AlertID:{alert.id}")
+            delete_seconds = get_delete_days_for_guild(bot, guild) * 86400
+            await guild.ban(current, reason=reason, delete_message_seconds=delete_seconds)
         embed = alert.embeds[0]
         view = ScreeningView.with_status(embed, "🔴 Banned (Automated)", discord.Color.red(), "banned")
         await alert.edit(embed=embed, view=view)
@@ -468,25 +587,19 @@ async def run_full_scan(bot: 'AntiScamBot', interaction: discord.Interaction):
             await interaction.followup.send(f"❌ **Scan Aborted:** Scan results channel not configured for {guild.name}.",
                                             ephemeral=True)
             return
-        keywords = await data_manager.load_keywords()
-        if not keywords:
-            await interaction.followup.send("❌ **Scan Aborted:** Could not load keywords file. Please check logs.",
-                                            ephemeral=True)
-            return
         if not guild.chunked:
             await guild.chunk()
         members = guild.members
         progress = await interaction.channel.send(f"🔍 Scan initiated for {len(members)} members in **{guild.name}**.")
         for checked, member in enumerate(members, 1):
-            if should_screen_member(bot, member):
-                result = await screen_member(bot, member, keywords)
-                if result is not None:
-                    flagged += 1
-                    result.content_type = "Bio/Identity (Scan)"
-                    try:
-                        await enforce_screening(bot, member, result, channel)
-                    except DISCORD_REQUEST_ERRORS:
-                        logger.exception("Could not alert for %s in %s", member.id, guild.id)
+            if screened := await screen_current_member(bot, member):
+                member, result = screened
+                flagged += 1
+                result.content_type = "Bio/Identity (Scan)"
+                try:
+                    await enforce_screening(bot, member, result, channel)
+                except DISCORD_REQUEST_ERRORS:
+                    logger.exception("Could not alert for %s in %s", member.id, guild.id)
             if checked % 50 == 0:
                 await progress.edit(content=f"🔍 Scan in progress… {checked}/{len(members)} checked, **{flagged}** flagged.")
         await progress.edit(content=f"✅ **Scan Complete for {guild.name}!** Checked **{checked}** members, **{flagged}** flagged.")

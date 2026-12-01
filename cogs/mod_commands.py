@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING
 import data_manager
 import screening_handler
 from ui.views import ConfirmRunView, RegexTestModal, OnboardView, ConfirmGlobalBanView, AlreadyBannedView, ConfirmGlobalUnbanView, LookupPaginatorView, KeywordPaginatorView, TestCurrentRegexModal, ConfirmMassBanView, ConfirmMassKickView, ConfirmRegexEditView
-from utils.checks import has_mod_role, federated_ban_block_reason
+from utils.checks import current_moderator_member, federated_ban_block_reason, has_mod_role, moderator_denial
 from utils.command_helpers import (
     MISSING_KEYWORDS, add_regex_to_list, change_keyword, format_keyword_list, remove_regex_from_list_by_id,
 )
@@ -27,22 +27,27 @@ class ModCommands(commands.Cog):
     def __init__(self, bot: 'AntiScamBot'):
         self.bot = bot
 
-    async def _unban_whitelisted_user_everywhere(self, user_id, moderator) -> list[str]:
+    async def _unban_whitelisted_user_everywhere(self, user_id, moderator, guild_ids: list[int]) -> list[str]:
         unbanned = []
+        pending = await data_manager.db_pending_unban_guild_ids(user_id)
         user = discord.Object(id=user_id)
         reason = f"[Whitelist] Unbanned by {moderator.name} after whitelist add."
-        for guild_id in self.bot.config.get("federated_guild_ids", []):
+        for guild_id in guild_ids:
             guild = self.bot.get_guild(guild_id)
             if guild is None:
                 continue
             try:
                 await guild.unban(user, reason=reason)
-            except discord.NotFound:
-                continue
+            except discord.NotFound as error:
+                if error.code != 10026:
+                    continue
             except DISCORD_REQUEST_ERRORS:
                 logger.exception("Could not unban whitelisted user %s in %s", user_id, guild_id)
+                continue
             else:
                 unbanned.append(guild.name)
+            if guild_id in pending:
+                await data_manager.db_resolve_pending_unban(user_id, guild_id)
         return unbanned
 
     async def _confirm_mass_action(self, interaction, ids, reason, view_type, title, description, color):
@@ -410,22 +415,19 @@ class ModCommands(commands.Cog):
             return
         
 
-        # Safety check: Is the user actually on the ban list?
-        existing_ban = await data_manager.db_get_ban(target_user_id)
-        if not existing_ban:
+        target = await data_manager.db_unban_target(target_user_id)
+        if target is None:
             await interaction.followup.send(
-                f"ℹ️ **Action Not Needed:** The user with ID `{user_id}` is not on the master federated ban list.",
+                f"ℹ️ No master ban or pending global unban exists for `{user_id}`.",
                 ephemeral=True
             )
             return
 
         try:
             user_to_unban = await self.bot.fetch_user(target_user_id)
-        except discord.NotFound:
-            # If user doesn't exist, we can still proceed with unban based on ID
+        except DISCORD_REQUEST_ERRORS:
             user_to_unban = discord.Object(id=target_user_id)
-            # Use data from DB for name if possible
-            user_to_unban.name = existing_ban.get("username", f"ID: {user_id}")
+            user_to_unban.name = target.username
             user_to_unban.display_avatar = None
         except Exception as e:
             await interaction.followup.send(f"❌ An error occurred while fetching the user: `{e}`", ephemeral=True)
@@ -440,7 +442,7 @@ class ModCommands(commands.Cog):
 
         confirm_embed = discord.Embed(
             title="⚠️ Confirm Global Unban",
-            description="You are about to remove this user from the federated ban list. This will unban them from **all** federated servers.",
+            description="This clears the master ban and requests any remaining unbans in federated servers.",
             color=discord.Color.orange()
         )
         if hasattr(user_to_unban, 'display_avatar') and user_to_unban.display_avatar:
@@ -449,8 +451,22 @@ class ModCommands(commands.Cog):
              confirm_embed.set_author(name=f"{user_to_unban.name} (`{user_to_unban.id}`)")
         confirm_embed.add_field(name="Reason", value=f"```{reason}```", inline=False)
 
-        view = ConfirmGlobalUnbanView(self.bot, interaction.user, user_to_unban, reason)
+        view = ConfirmGlobalUnbanView(self.bot, interaction.user, user_to_unban, reason, target.revision)
         await interaction.followup.send(embed=confirm_embed, view=view, ephemeral=True)
+
+    async def _update_whitelist(self, interaction: discord.Interaction, user_id: int, *, enabled: bool) -> bool | None:
+        member = await current_moderator_member(interaction)
+        try:
+            changed = await data_manager.set_whitelisted_user(
+                user_id, enabled=enabled, permission_error=lambda config: (
+                    moderator_denial(interaction, self.bot.config, member) or moderator_denial(interaction, config, member)
+                ),
+            )
+        except data_manager.InvalidConfig as error:
+            await interaction.followup.send(f"❌ {error}", ephemeral=True)
+            return None
+        self.bot.config = data_manager.load_federation_config()
+        return changed
 
     @app_commands.command(name="whitelist-add", description="Adds a user ID to the global whitelist and removes existing federated bans.")
     @app_commands.describe(user_id="The Discord User ID to whitelist.")
@@ -465,11 +481,12 @@ class ModCommands(commands.Cog):
             return
 
         await interaction.response.defer(ephemeral=True)
-
-        added = await data_manager.set_whitelisted_user(target_user_id, enabled=True)
-        self.bot.config = data_manager.load_federation_config()
-        removed_from_master_list = await data_manager.db_remove_ban(target_user_id)
-        unbanned_guilds = await self._unban_whitelisted_user_everywhere(target_user_id, interaction.user)
+        async with data_manager.ban_action_lock(target_user_id):
+            if (added := await self._update_whitelist(interaction, target_user_id, enabled=True)) is None:
+                return
+            guild_ids = self.bot.config.get("federated_guild_ids", [])
+            removed_from_master_list = await data_manager.db_remove_ban(target_user_id)
+            unbanned_guilds = await self._unban_whitelisted_user_everywhere(target_user_id, interaction.user, guild_ids)
         unban_count = len(unbanned_guilds)
 
         logger.info(
@@ -497,9 +514,9 @@ class ModCommands(commands.Cog):
             return
 
         await interaction.response.defer(ephemeral=True)
-
-        removed = await data_manager.set_whitelisted_user(target_user_id, enabled=False)
-        self.bot.config = data_manager.load_federation_config()
+        async with data_manager.ban_action_lock(target_user_id):
+            if (removed := await self._update_whitelist(interaction, target_user_id, enabled=False)) is None:
+                return
 
         if removed:
             logger.info(f"Moderator {interaction.user.name} removed {target_user_id} from the global whitelist.")

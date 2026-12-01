@@ -13,6 +13,16 @@ if TYPE_CHECKING:
 AUDIT_REASON_LIMIT = 512
 DISCORD_REQUEST_ERRORS = (discord.HTTPException, aiohttp.ClientError, OSError, asyncio.TimeoutError)
 
+
+async def is_banned(guild: discord.Guild, user: discord.abc.Snowflake) -> bool:
+    try:
+        await guild.fetch_ban(user)
+    except discord.NotFound as error:
+        if error.code == 10026:
+            return False
+        raise
+    return True
+
 def get_timeout_minutes_for_guild(bot: 'AntiScamBot', guild: discord.Guild) -> int:
     """Gets the configured timeout duration in minutes for a specific guild."""
     config = bot.config

@@ -77,6 +77,10 @@ def exclude_trusted_urls(text: str, domain_patterns: list[str]) -> str:
     return URL_CANDIDATE.sub(replace, text)
 
 
+def has_text_rules(ruleset: dict) -> bool:
+    return any(ruleset.get(key) for key in ("substring", "simple_keywords", "smart", "regex_patterns"))
+
+
 def check_text_for_keywords(text_to_check: str, ruleset: dict, regex_source_label: str | None = None,
                             *, evidence: dict[str, str] | None = None) -> list[str]:
     """

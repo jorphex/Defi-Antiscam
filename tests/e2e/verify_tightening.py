@@ -10,6 +10,7 @@ import copy
 from datetime import datetime, timedelta, timezone
 import json
 import hashlib
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -21,13 +22,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 import aiohttp
 from aiohttp import web
 import discord
+from ruamel.yaml import YAML
 import data_manager as dm
 from cogs import background_tasks as bg
 from cogs.event_listeners import EventListeners
 from cogs.mod_commands import ModCommands
 from cogs.owner_commands import OwnerCommands
 from screening_handler import run_full_scan
-from ui.views import LookupPaginatorView, OnboardView
+from ui.views import LookupPaginatorView, OnboardView, ScreeningView
 from utils.federation_handler import process_federated_ban, process_federated_unban
 
 
@@ -35,8 +37,11 @@ def missing():
     return discord.NotFound(NS(status=404, reason='not found'), {'message': 'not found', 'code': 10026})
 
 
-def interaction():
-    return NS(user=NS(id=77, name='moderator', mention='<@77>'), guild=NS(id=1, name='Test'),
+def interaction(client=None, *, guild=None):
+    user = NS(id=77, name='moderator', mention='<@77>', roles=[NS(id=9)])
+    guild = guild or NS(id=1, name='Test', get_member=lambda uid: user if uid == user.id else None)
+    return NS(client=client if client is not None else NS(),
+              user=user, guild=guild,
               response=NS(defer=AsyncMock(), send_message=AsyncMock(), edit_message=AsyncMock()),
               followup=NS(send=AsyncMock()), edit_original_response=AsyncMock())
 
@@ -53,6 +58,18 @@ def discord_user(member, **fields):
     })
 
 
+def write_alongside_edit(edit):
+    original_write = dm._atomic_write
+
+    def write(path, writer, **kwargs):
+        def stage(stream):
+            writer(stream)
+            edit()
+        return original_write(path, stage, **kwargs)
+
+    return patch.object(dm, "_atomic_write", side_effect=write)
+
+
 async def verify_moderation_events(evidence):
     moderator = NS(id=77, name="mod", mention="<@77>", roles=[NS(id=9)], bot=False)
     target = NS(id=987, name="target", bot=False)
@@ -62,10 +79,20 @@ async def verify_moderation_events(evidence):
             return moderator
         raise missing()
 
-    guild = NS(id=1, name="Test", get_member=lambda _uid: None, fetch_member=fetch_member,
+    cache = {}
+    guild = NS(id=1, name="Test", get_member=cache.get, fetch_member=fetch_member,
                fetch_ban=AsyncMock(side_effect=missing()), ban=AsyncMock(), unban=AsyncMock(side_effect=missing()))
-    partner = NS(id=2, name="Partner", fetch_member=fetch_member,
+    partner = NS(id=2, name="Partner", get_member=lambda _uid: None, fetch_member=fetch_member,
                  fetch_ban=AsyncMock(side_effect=missing()), ban=AsyncMock(), unban=AsyncMock())
+    partner_ban_history = []
+
+    async def partner_audit_logs(*, action, after, limit):
+        assert action == discord.AuditLogAction.ban and limit is None
+        for entry in partner_ban_history:
+            if entry.id > after.id:
+                yield entry
+
+    partner.audit_logs = partner_audit_logs
     dispatched = Mock()
     state = NS(_get_guild=lambda _guild_id: guild, _users={}, dispatch=dispatched)
     guild._state = state
@@ -75,9 +102,10 @@ async def verify_moderation_events(evidence):
              federation_semaphore=asyncio.Semaphore(1))
     cog = EventListeners(bot)
 
-    async def audit(action, user, reason):
+    async def audit(action, user, reason, *, at=None):
         discord.state.ConnectionState.parse_guild_audit_log_entry_create(state, {
-            "guild_id": "1", "id": "123", "target_id": str(target.id), "action_type": action.value,
+            "guild_id": "1", "id": str(discord.utils.time_snowflake(at or datetime.now(timezone.utc))),
+            "target_id": str(target.id), "action_type": action.value,
             "user_id": str(user.id), "reason": reason,
         })
         name, entry = dispatched.call_args.args
@@ -95,12 +123,141 @@ async def verify_moderation_events(evidence):
 
     bot.fetch_user.reset_mock()
     bot.fetch_user.side_effect = discord.HTTPException(NS(status=503, reason="Unavailable"), "Profile outage")
-    await asyncio.gather(*(audit(discord.AuditLogAction.unban, moderator, "Approved appeal") for _ in range(2)))
+    approval_ms = (await dm.db_unban_target(target.id)).activated_at_ms + 2
+    approved_at = datetime.fromtimestamp(approval_ms / 1000, tz=timezone.utc)
+    await asyncio.gather(*(audit(discord.AuditLogAction.unban, moderator, "Approved appeal", at=approved_at)
+                           for _ in range(2)))
     bot.fetch_user.assert_not_awaited()
     partner.unban.assert_awaited_once()
     assert partner.unban.await_args.args[0].id == target.id
     assert await dm.db_get_ban(target.id) is None
     evidence["audit_events"] = "Local unbans preserved the master ban, uncached global unban propagated once by ID"
+
+    bot.fetch_user.side_effect = None
+    bot.fetch_user.return_value = discord_user(target)
+    for command, already_banned in ((ModCommands.global_ban, False), (ModCommands.global_unban, True)):
+        if already_banned:
+            await dm.db_add_ban(target.id, target.name, "Fixture ban", 1, guild.name, moderator.id, "2026-01-01")
+        original = await dm.db_get_ban(target.id)
+        event = interaction(bot, guild=guild)
+        assert await command.checks[0](event)
+        await command.callback(ModCommands(bot), event, str(target.id), "Fixture moderation")
+        view = event.followup.send.await_args.kwargs["view"]
+        click = interaction(bot, guild=guild)
+        cache[moderator.id] = NS(roles=[])
+        if await view.interaction_check(click):
+            await view.confirm.callback(click)
+        cache.clear()
+        click.response.send_message.assert_awaited_once()
+        assert "required role" in click.response.send_message.await_args.args[0]
+        assert await dm.db_get_ban(target.id) == original
+    evidence["moderator_confirmations"] = "Observed revocation blocked both confirmations carrying earlier roles"
+
+    cache[moderator.id] = moderator
+    queued_click = interaction(bot, guild=guild)
+    lock = dm.ban_action_lock(target.id)
+    queued = asyncio.Event()
+
+    def observe_lock(user_id):
+        assert user_id == target.id
+        queued.set()
+        return lock
+
+    async with lock:
+        with patch.object(dm, "ban_action_lock", side_effect=observe_lock):
+            confirmation = asyncio.create_task(view.confirm.callback(queued_click))
+            await asyncio.wait_for(queued.wait(), 2)
+            cache[moderator.id] = NS(roles=[])
+    await confirmation
+    assert "required role" in queued_click.followup.send.await_args.args[0]
+    assert await dm.db_get_ban(target.id) == original
+    cache.clear()
+    evidence["queued_unban_authority"] = "Role revocation while queued prevented the unban from starting"
+
+    guild.unban.reset_mock()
+    partner.unban.reset_mock()
+    partner.fetch_ban.side_effect = None
+    partner.unban.side_effect = [aiohttp.ClientConnectionError("Unban unavailable"), None]
+    attempt = await process_federated_unban(bot, guild, target, moderator, "Fixture appeal", True)
+    assert set(attempt.failed) == {partner.id} and await dm.db_get_ban(target.id) is None
+    retry_views = []
+    for _ in range(2):
+        retry = interaction(bot, guild=guild)
+        await ModCommands.global_unban.callback(ModCommands(bot), retry, str(target.id), "Retry fixture appeal")
+        retry_views.append(retry.followup.send.await_args.kwargs["view"])
+    view, superseded_view = retry_views
+    click = interaction(bot, guild=guild)
+    assert await view.interaction_check(click)
+    await view.confirm.callback(click)
+    assert "processed" in click.followup.send.await_args.args[0]
+    assert guild.unban.await_count == 1 and partner.unban.await_count == 2
+    assert await dm.db_unban_target(target.id) is None
+    evidence["unban_retry"] = "Global unban retried the failed guild by ID after clearing the master ban"
+
+    await dm.db_add_ban(target.id, target.name, "New fixture ban", 1, guild.name, moderator.id, "2026-01-02")
+    latest = await dm.db_unban_target(target.id)
+    native = datetime.fromtimestamp((latest.activated_at_ms + 4) / 1000, tz=timezone.utc)
+    earlier = native - timedelta(milliseconds=2)
+    await audit(discord.AuditLogAction.ban, moderator, "New native ban", at=native)
+    await audit(discord.AuditLogAction.unban, moderator, "Earlier appeal", at=earlier)
+    assert guild.unban.await_count == 1 and partner.unban.await_count == 2
+    assert (await dm.db_unban_target(target.id)).revision != latest.revision
+    assert (await dm.db_get_ban(target.id))["reason"] == "New fixture ban"
+    evidence["native_reban_revision"] = "The earlier audit unban preserved the newer native ban and the original evidence"
+
+    click = interaction(bot, guild=guild)
+    assert await superseded_view.interaction_check(click)
+    await superseded_view.confirm.callback(click)
+    assert "changed" in click.followup.send.await_args.args[0]
+    assert guild.unban.await_count == 1 and partner.unban.await_count == 2
+    assert (await dm.db_get_ban(target.id))["reason"] == "New fixture ban"
+    evidence["unban_confirmation_revision"] = "A superseded unban confirmation preserved a newer master ban"
+
+    partner.unban.side_effect = aiohttp.ClientConnectionError("Unban unavailable")
+    attempt = await process_federated_unban(bot, guild, target, moderator, "Fixture appeal", True)
+    assert set(attempt.failed) == {partner.id}
+    partner.fetch_ban.side_effect = missing()
+    await cog.on_member_unban(partner, target)
+    assert await dm.db_unban_target(target.id) is None
+    evidence["observed_unban_checkpoint"] = "A confirmed local unban resolved the pending destination"
+
+    await dm.db_add_ban(target.id, target.name, "Fixture ban", 1, guild.name, moderator.id, "2026-01-03")
+    partner.fetch_ban.side_effect = None
+    attempt = await process_federated_unban(bot, guild, target, moderator, "Fixture appeal", True)
+    assert set(attempt.failed) == {partner.id}
+    partner_ban_history.append(NS(id=discord.utils.time_snowflake(datetime.now(timezone.utc)), target=target))
+    partner.unban.reset_mock()
+    retry = await process_federated_unban(bot, guild, target, moderator, "Fixture retry", True)
+    assert retry is not None and not retry.failed and await dm.db_unban_target(target.id) is None
+    partner.unban.assert_not_awaited()
+    partner.fetch_ban.side_effect = missing()
+    evidence["retry_preserves_newer_local_ban"] = "Discord audit history retired the retry before sending an unban"
+
+    async def protected_during_ban_lookup(_user):
+        cache[target.id] = NS(roles=[NS(id=9)])
+        raise missing()
+
+    guild.fetch_ban.side_effect = protected_during_ban_lookup
+    guild.ban.reset_mock()
+    partner.ban.reset_mock()
+    bot.pending_ai_actions = {}
+    bot.get_user = {target.id: discord_user(target)}.get
+    click = interaction(bot, guild=guild)
+    embed = discord.Embed(description="Screening alert").set_footer(text=f"User ID: {target.id}")
+    embed.add_field(name="Status", value="Awaiting review")
+    click.message = NS(id=1, embeds=[embed])
+    click.followup.edit_message = AsyncMock()
+    view = ScreeningView()
+    assert await view.interaction_check(click)
+    for whitelist, denial in (([target.id], "global whitelist"), ([], "moderators")):
+        bot.config["whitelisted_user_ids"] = whitelist
+        await view.ban_button.callback(click)
+        update = click.followup.edit_message.await_args.kwargs
+        assert denial in next(field.value for field in update["embed"].fields if field.name == "Status")
+        assert not update["view"].ban_button.disabled and await dm.db_get_ban(target.id) is None
+    guild.ban.assert_not_awaited()
+    partner.ban.assert_not_awaited()
+    evidence["denied_master_ban"] = "A moderator role observed during destination checks blocked Discord bans and the master entry"
 
 
 async def verify_screening_events(evidence):
@@ -117,13 +274,14 @@ async def verify_screening_events(evidence):
     author.global_name = None
     author.primary_guild = discord.PrimaryGuild(state=None, data={"identity_enabled": False})
     guild.fetch_member = AsyncMock(return_value=author)
+    guild.get_member = {author.id: author}.get
     bot = NS(
         config={
             "federated_guild_ids": [1], "action_alert_channels": {"1": 9},
             "flood_detection": {"enabled": True, "message_threshold": 2, "channel_threshold": 2},
         },
         get_channel={9: alert_channel, 10: foreign_channel}.get, fetch_user=AsyncMock(return_value=NS(bio=None)),
-        llm_client=None, message_history={}, bio_check_cache={}, scam_server_ids=[5], suspicious_identity_tags=[],
+        llm_client=None, message_history={}, bio_check_cache={}, scam_server_ids=[5],
         screening_semaphore=asyncio.Semaphore(1),
     )
     cog = EventListeners(bot)
@@ -172,12 +330,29 @@ async def verify_screening_events(evidence):
     evidence["screening_events"] = "Screening precedence, guild-scoped alert delivery, and join exemptions verified"
 
     guild.fetch_member.side_effect = None
+    author.nick = "global-spam"
+    verified = copy.copy(author)
+    verified.nick, verified.timeout = None, AsyncMock()
+    guild.fetch_member.return_value = verified
+    bot.fetch_user.return_value = discord_user(author, primary_guild={"identity_enabled": False})
+    await cog.on_member_join(author)
+    verified.timeout.assert_not_awaited()
+    alert_channel.send.assert_not_awaited()
+    evidence["verified_join_nickname"] = "A nickname removed before membership verification no longer triggered a timeout"
+
+    author.nick = None
     guild.fetch_member.return_value = author
     author.primary_guild = discord.PrimaryGuild(state=None, data=badge)
     bot.fetch_user.return_value = discord_user(author)
     await cog.on_member_join(author)
     alert_channel.send.assert_awaited_once()
     assert alert_channel.send.await_args.kwargs["embed"].title == "🚨 Flagged User (Malicious Server Badge)"
+    verified.primary_guild = discord.PrimaryGuild(state=None, data={"identity_enabled": False})
+    guild.fetch_member.return_value = verified
+    await cog.on_member_join(author)
+    alert_channel.send.assert_awaited_once()
+    evidence["verified_join_badge"] = "A badge disabled before membership verification no longer triggered a timeout"
+    guild.fetch_member.return_value = author
     bot.fetch_user.return_value = discord_user(author, primary_guild={"identity_enabled": False})
     await cog.on_member_join(author)
     alert_channel.send.assert_awaited_once()
@@ -195,8 +370,7 @@ async def verify_screening_events(evidence):
     alert_channel.send.reset_mock()
     alert_channel.send.side_effect = [aiohttp.ClientConnectionError("Alert unavailable"), None]
     progress = NS(edit=AsyncMock())
-    scan = interaction()
-    scan.guild = guild
+    scan = interaction(guild=guild)
     scan.channel = NS(send=AsyncMock(return_value=progress))
     await run_full_scan(bot, scan)
     assert [args[0] for args, _ in bot.fetch_user.await_args_list] == [author.id, second.id]
@@ -242,10 +416,125 @@ async def verify_screening_events(evidence):
         inspect_bio(bio[:1000], "📝 Flagged Bio", identity=False)
     evidence["analysis_evidence"] = "Analysis bio text matches alert excerpts, omitted for badge-only flags and missing import bios"
 
+    bot.user = NS(id=55, name="bot")
+    bot.guilds = [guild]
+    bot.get_guild = lambda _id: None
+    with patch("llm_handler.initialize_gemini"):
+        await cog.on_ready()
+    bot.fetch_user.return_value = discord_user(author, primary_guild={
+        "identity_guild_id": "6", "identity_enabled": True, "tag": "HELP",
+    })
+    author.timeout.reset_mock()
+    await cog.on_member_join(author)
+    author.timeout.assert_awaited_once()
+    global_path = Path(dm.GLOBAL_CONFIG_FILE)
+    yaml = YAML()
+    document = yaml.load(global_path)
+    document["global_keywords"]["suspicious_identity_tags"] = []
+    yaml.dump(document, global_path)
+    edit = interaction(bot)
+    await ModCommands.add_bio_keyword.callback(ModCommands(bot), edit, "tag reload")
+    assert edit.followup.send.await_args.args[0].startswith("✅")
+    await cog.on_member_join(author)
+    author.timeout.assert_awaited_once()
+    evidence["badge_tag_reload"] = "A keyword command picked up tag removal before the next join"
+
+    bot.fetch_user.return_value = discord_user(author, primary_guild=badge)
+    guild.get_channel = guild.get_channel_or_thread = {123: alert_channel}.get
+    guild.members = [author]
+    alert_channel.send.reset_mock()
+    alert_channel.send.side_effect = None
+    scan = interaction(bot, guild=guild)
+    progress = NS(edit=AsyncMock())
+    scan.channel = NS(send=AsyncMock(return_value=progress))
+    with patch.object(dm, "load_keywords", new_callable=AsyncMock, return_value={}):
+        await cog.on_member_join(author)
+        alert_channel.send.assert_awaited_once()
+        assert alert_channel.send.await_args.kwargs["embed"].title == "🚨 Flagged User (Malicious Server Badge)"
+        await dm.db_add_ban(author.id, author.name, "Fixture ban", 2, "Partner", 77, "2026-01-01")
+        await run_full_scan(bot, scan)
+        assert "**1** flagged" in progress.edit.await_args.kwargs["content"]
+        assert alert_channel.send.await_args.kwargs["embed"].title == "🚨 Flagged User (Master Ban List)"
+        await dm.db_remove_ban(author.id)
+        bot.scam_server_ids = []
+        bot.fetch_user.reset_mock()
+        await cog.on_member_join(author)
+        await run_full_scan(bot, scan)
+        bot.fetch_user.assert_not_awaited()
+    evidence["screening_without_keywords"] = "Joins and full scans still flagged badge IDs and master bans with an empty rules cache"
+
+    server_path = Path(dm.SERVERS_CONFIG_DIR) / "1.yaml"
+    saved_server, saved_global = server_path.read_bytes(), global_path.read_bytes()
+
+    async def scan_policy(role, keyword):
+        server_path.write_text(f"guild_id: 1\nchannels: {{action_alert: 123}}\nroles: {{moderator: [{role}]}}\n"
+                               f"keywords: {{username_keywords: {{substring: [{keyword}]}}, "
+                               f"bio_and_message_keywords: {{simple_keywords: [{keyword}]}}}}\n", encoding="utf-8")
+        bot.config, _, _ = await dm.reload_config()
+
+    async def reload_during_scan(_content):
+        await scan_policy(8, "current-name")
+        return progress
+
+    author.roles, author.nick = [NS(id=9)], "old-name"
+    await scan_policy(9, "old-name")
+    scan.channel.send.side_effect = reload_during_scan
+    author.timeout.reset_mock()
+    await run_full_scan(bot, scan)
+    assert "**0** flagged" in progress.edit.await_args.kwargs["content"]
+    author.timeout.assert_not_awaited()
+
+    server_path.write_bytes(saved_server)
+    bot.config, _, _ = await dm.reload_config()
+    author.roles, author.nick = [], None
+    await dm.db_add_ban(author.id, author.name, "Fixture ban", 2, "Partner", 77, "2026-01-01")
+
+    async def whitelist_during_join(_uid):
+        await ModCommands.whitelist_add.callback(ModCommands(bot), interaction(bot), str(author.id))
+        return author
+
+    guild.fetch_member.side_effect = whitelist_during_join
+    await cog.on_member_join(author)
+    assert dm.is_user_whitelisted(author.id, bot.config) and await dm.db_get_ban(author.id) is None
+    author.timeout.assert_not_awaited()
+    global_path.write_bytes(saved_global)
+    bot.config, _, _ = await dm.reload_config()
+    await dm.db_add_ban(author.id, author.name, "Fixture ban", 2, "Partner", 77, "2026-01-01")
+
+    async def unban_during_join(_uid):
+        assert await process_federated_unban(bot, guild, author, interaction().user, "Fixture appeal", True)
+        return author
+
+    guild.fetch_member.side_effect = unban_during_join
+    with patch.object(dm, "FED_STATS_FILE", str(global_path.with_name("screening_stats.json"))):
+        await cog.on_member_join(author)
+    assert await dm.db_get_ban(author.id) is None
+    author.timeout.assert_not_awaited()
+
+    author.roles, author._user.bio = [NS(id=9)], None
+    bot.bio_check_cache.clear()
+    bot.fetch_user.reset_mock()
+    await scan_policy(8, "old-name")
+
+    async def reload_during_bio(_uid):
+        await scan_policy(9, "current-name")
+        return NS(bio="old-name")
+
+    bot.fetch_user.side_effect = reload_during_bio
+    reply = message("ordinary reply", 2)
+    await cog.on_message(reply)
+    bot.fetch_user.assert_awaited_once_with(author.id)
+    reply.delete.assert_not_awaited()
+    author.timeout.assert_not_awaited()
+    server_path.write_bytes(saved_server)
+    await dm.reload_config()
+    evidence["screening_policy_changes"] = "A scan reload, a completed unban, and a bio reload preserved current screening decisions"
+
 
 async def verify_bulk_transport_recovery(evidence):
+    moderator = interaction().user
     origin = NS(
-        id=1, name="Origin", get_channel=lambda _channel_id: None,
+        id=1, name="Origin", get_channel=lambda _channel_id: None, get_member={moderator.id: moderator}.get,
         kick=AsyncMock(side_effect=[aiohttp.ClientConnectionError("Kick response unavailable"), None]),
         unban=AsyncMock(side_effect=aiohttp.ClientConnectionError("Unban response unavailable")),
     )
@@ -253,8 +542,7 @@ async def verify_bulk_transport_recovery(evidence):
     bot = NS(config=dm.load_federation_config(), user=NS(id=55), get_guild={1: origin, 2: partner}.get)
     cog = ModCommands(bot)
 
-    event = interaction()
-    event.guild = origin
+    event = interaction(guild=origin)
     await ModCommands.mass_kick.callback(cog, event, "111, 222", "Review fixture")
     await event.response.send_message.await_args.kwargs["view"].confirm.callback(event)
     assert [call.args[0].id for call in origin.kick.await_args_list] == [111, 222]
@@ -263,8 +551,7 @@ async def verify_bulk_transport_recovery(evidence):
     assert fields["Successfully Kicked"] == fields["Failed"] == "**1**"
 
     await dm.db_add_ban(333, "target", "Original reason", 1, origin.name, 77, "2026-01-01")
-    event = interaction()
-    event.guild = origin
+    event = interaction(bot, guild=origin)
     await ModCommands.whitelist_add.callback(cog, event, "333")
     origin.unban.assert_awaited_once()
     partner.unban.assert_awaited_once()
@@ -273,26 +560,164 @@ async def verify_bulk_transport_recovery(evidence):
     assert "Federated unbans applied: **1**" in event.followup.send.await_args.args[0]
     evidence["bulk_transport_recovery"] = "Mass kick and whitelist unban continued after transport errors without replay"
 
+    await dm.db_add_ban(334, "other target", "Original reason", 1, origin.name, 77, "2026-01-01")
+    missing_yaml = Path(dm.DATA_DIR) / "missing.yaml"
+    legacy = missing_yaml.with_suffix(".json")
+    global_path = Path(dm.GLOBAL_CONFIG_FILE)
+    saved_yaml = global_path.read_bytes()
+    server_path = Path(dm.SERVERS_CONFIG_DIR) / "1.yaml"
+    saved_server = server_path.read_bytes()
+
+    async def revoke_moderator(**_kwargs):
+        server_path.write_bytes(saved_server.replace(b"moderator: [9]", b"moderator: [8]"))
+        bot.config, _, _ = await dm.reload_config()
+
+    for command, user_id in ((ModCommands.whitelist_add, "334"), (ModCommands.whitelist_remove, "333")):
+        event = interaction(bot, guild=origin)
+        assert await command.checks[0](event)
+        event.response.defer.side_effect = revoke_moderator
+        await command.callback(cog, event, user_id)
+        assert "required role" in event.followup.send.await_args.args[0]
+        assert global_path.read_bytes() == saved_yaml
+        server_path.write_bytes(saved_server)
+        bot.config, _, _ = await dm.reload_config()
+
+    cache = {}
+    event = interaction(bot, guild=origin)
+    origin.get_member = cache.get
+
+    async def fetch_during_revocation(uid):
+        cache[uid] = NS(roles=[])
+        return moderator
+
+    origin.fetch_member = AsyncMock(side_effect=fetch_during_revocation)
+    await ModCommands.whitelist_add.callback(cog, event, "334")
+    assert "required role" in event.followup.send.await_args.args[0]
+    assert global_path.read_bytes() == saved_yaml
+    origin.get_member = {moderator.id: moderator}.get
+
+    concurrent_yaml = saved_yaml + b"bot_owner_id: 88\n"
+    event = interaction(bot, guild=origin)
+    with write_alongside_edit(lambda: global_path.write_bytes(concurrent_yaml)):
+        await ModCommands.whitelist_add.callback(cog, event, "334")
+    assert "whitelist config changed" in event.followup.send.await_args.args[0]
+    assert global_path.read_bytes() == concurrent_yaml and await dm.db_get_ban(334) is not None
+    origin.unban.assert_awaited_once()
+    partner.unban.assert_awaited_once()
+    global_path.write_bytes(saved_yaml)
+    evidence["whitelist_commit_guard"] = "Both commands refused revoked moderators and a concurrent edit kept its config and bans"
+
+    active_config = bot.config
+    with patch.object(dm, "GLOBAL_CONFIG_FILE", str(missing_yaml)), patch.object(dm, "LEGACY_CONFIG_FILE", str(legacy)):
+        invalid_sources = (
+            (legacy, "legacy", ("[]", '{"federated_guild_ids": null}', '{"whitelisted_user_ids": "333"}'),
+             ModCommands.whitelist_add, "334"),
+            (missing_yaml, "global", ("null", "last_review: 2026-02-31", "federated_guild_ids: [1, {}]"),
+             ModCommands.whitelist_remove, "333"),
+        )
+        for path, source, invalid_documents, command, user_id in invalid_sources:
+            for malformed in invalid_documents:
+                path.write_text(malformed, encoding="utf-8")
+                event = interaction(bot, guild=origin)
+                await command.callback(cog, event, user_id)
+                assert path.read_text(encoding="utf-8") == malformed
+                assert path == missing_yaml or not missing_yaml.exists()
+                assert bot.config is active_config and dm.get_whitelisted_user_ids(bot.config) == {333}
+                assert f"{source} config is invalid" in event.followup.send.await_args.args[0]
+            path.unlink()
+
+        broken_server = Path(dm.SERVERS_CONFIG_DIR) / "broken.yaml"
+        for document, error in (
+            (None, "The active global config is missing."),
+            ("guild_id: 2\nflood_detection: [\n", "Malformed YAML in broken.yaml."),
+            ("guild_id: 1\nroles: {whitelisted: null}\n", "The server config in broken.yaml is invalid."),
+        ):
+            if document is not None:
+                missing_yaml.write_bytes(saved_yaml)
+                broken_server.write_text(document, encoding="utf-8")
+            event = interaction(bot, guild=origin)
+            await ModCommands.whitelist_add.callback(cog, event, "334")
+            assert bot.config is active_config
+            assert error in event.followup.send.await_args.args[0]
+            if document is None:
+                assert not missing_yaml.exists()
+            else:
+                assert missing_yaml.read_bytes() == saved_yaml
+                broken_server.unlink()
+                missing_yaml.unlink()
+        assert await dm.db_get_ban(334) is not None
+        origin.unban.assert_awaited_once()
+        partner.unban.assert_awaited_once()
+
+        legacy.write_text(json.dumps({
+            "federated_guild_ids": [1, "1", 2], "whitelisted_user_ids": ["333"], "moderator_roles_per_guild": {"1": [9]},
+        }), encoding="utf-8")
+        Path(dm.LEGACY_KEYWORDS_FILE).write_text('{"global_keywords": null}', encoding="utf-8")
+        event = interaction(bot, guild=origin)
+        await ModCommands.whitelist_add.callback(cog, event, "334")
+        assert origin.unban.await_count == partner.unban.await_count == 2
+        assert dm.get_whitelisted_user_ids(bot.config) == {333, 334} and await dm.db_get_ban(334) is None
+        assert await dm.load_keywords() == {}, "Malformed legacy rules must stay out of the active cache"
+    evidence["whitelist_config_fallback"] = "Invalid configs blocked both commands, and valid legacy guilds were unbanned once each"
+
+    bot.config, _, _ = await dm.reload_config()
+    started, release, removing = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def hold_unban(_target, **_kwargs):
+        started.set()
+        await release.wait()
+
+    origin.unban.side_effect = hold_unban
+    add, remove = interaction(bot), interaction(bot)
+    add.guild = remove.guild = origin
+    remove.response.defer.side_effect = lambda **_kwargs: removing.set()
+    adding = asyncio.create_task(ModCommands.whitelist_add.callback(cog, add, "333"))
+    await asyncio.wait_for(started.wait(), 2)
+    pending = asyncio.create_task(ModCommands.whitelist_remove.callback(cog, remove, "333"))
+    await asyncio.wait_for(removing.wait(), 2)
+    try:
+        assert not pending.done() and dm.is_user_whitelisted(333, bot.config)
+    finally:
+        release.set()
+    await asyncio.wait_for(asyncio.gather(adding, pending), 4)
+    assert not dm.is_user_whitelisted(333, bot.config)
+    evidence["whitelist_action_order"] = "Removal waited for the pending whitelist add to finish its Discord unbans"
+
 
 async def verify_flood_overrides(evidence):
     global_path = Path(dm.GLOBAL_CONFIG_FILE)
     servers = Path(dm.SERVERS_CONFIG_DIR)
     defaults = (
-        "defaults:\n  flood_detection:\n    enabled: true\n"
+        "federated_guild_ids: [1, 2, 3]\nbot_owner_id: 77\ndefaults:\n  flood_detection:\n    enabled: true\n"
         "    time_window_seconds: 5\n    message_threshold: 3\n    channel_threshold: 2\n"
     )
-    global_path.write_text(defaults, encoding="utf-8")
+    global_path.write_text(defaults.removeprefix("federated_guild_ids: [1, 2, 3]\n"), encoding="utf-8")
 
     def write_server(guild_id, flood=""):
         config = f"guild_id: {guild_id}\nchannels:\n  action_alert: {guild_id}\n"
         (servers / f"{guild_id}.yaml").write_text(config + flood, encoding="utf-8")
 
     write_server(1)
-    write_server(2, "flood_detection: {enabled: false}\n")
     write_server(3, "flood_detection: {message_threshold: 2}\n")
+    duplicate = servers / "2-copy.yaml"
+    duplicate.write_text("guild_id: 2\n", encoding="utf-8")
+    (servers / "2.yaml").write_text("null\n", encoding="utf-8")
+    with patch.multiple(
+        dm, _config_cache=None, _config_cache_mtime=None, _config_cache_source=None,
+        _keywords_cache=None, _keywords_cache_mtime=None, _keywords_cache_source=None,
+    ):
+        assert dm.load_federation_config()["federated_guild_ids"] == [1, 3]
+        write_server(2, "flood_detection: {enabled: false}\n")
+        assert dm.load_federation_config(refresh=True)["federated_guild_ids"] == [1, 2, 3]
+        duplicate.unlink()
+        (servers / "2.yaml").unlink()
+        assert dm.load_federation_config(refresh=True)["federated_guild_ids"] == [1, 3]
+    write_server(2, "flood_detection: {enabled: false}\n")
+    evidence["cold_config_scope"] = "Cold startup excluded the rejected guild, and repair and deletion changed membership"
+
     now = datetime.now(timezone.utc)
     bot = NS(config=dm.load_federation_config(refresh=True), message_history={}, bio_check_cache={},
-             fetch_user=AsyncMock(return_value=NS(bio=None)), llm_client=None)
+             fetch_user=AsyncMock(return_value=NS(bio=None)), llm_client=None, user=NS(id=55), get_guild=lambda _id: None)
     cog = EventListeners(bot)
     alerts = {}
     members = {}
@@ -311,6 +736,38 @@ async def verify_flood_overrides(evidence):
     with patch("screening_handler.datetime", wraps=datetime) as clock, patch.object(dm, "load_scam_servers", return_value=[]):
         clock.now.side_effect = lambda tz: now
         refresh = bg.BackgroundTasks(bot).refresh_config_cache
+        server_path = servers / "1.yaml"
+        original_server = server_path.read_bytes()
+        write_server(
+            1, "roles: {moderator: [8]}\n"
+            "keywords: {bio_and_message_keywords: {simple_keywords: [old-rule]}}\n",
+        )
+        await refresh()
+        stat = server_path.stat()
+        server_path.write_bytes(server_path.read_bytes().replace(b"[8]", b"[9]").replace(b"old-rule", b"new-rule"))
+        os.utime(server_path, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+        await refresh()
+        assert bot.config["whitelisted_roles_per_guild"]["1"] == [9]
+        assert (await dm.load_keywords())["per_server_keywords"]["1"]["bio_and_message_keywords"]["simple_keywords"] == ["new-rule"]
+        members[1].roles = [NS(id=9)]
+        await send(1, 10, content="new-rule")
+        members[1].timeout.assert_not_awaited()
+        evidence["coherent_yaml_reload"] = "One metadata-preserving edit activated both the role exemption and the new rule"
+
+        server_path.write_bytes(server_path.read_bytes().replace(b"[9]", b"[8]").replace(b"new-rule", b"next-rule"))
+        whitelist = interaction(bot)
+        await ModCommands.whitelist_add.callback(ModCommands(bot), whitelist, "125")
+        assert dm.is_user_whitelisted(125, bot.config)
+        assert bot.config["whitelisted_roles_per_guild"]["1"] == [8]
+        await send(1, 10, content="new-rule")
+        members[1].timeout.assert_not_awaited()
+        evidence["whitelist_yaml_reload"] = "Whitelist add activated changed moderator exemptions and rules together"
+
+        bot.message_history.pop(1, None)
+        members[1].roles = []
+        server_path.write_bytes(original_server)
+        await refresh()
+
         await send(2, 10, 20, 20)
         assert alerts[2].send.await_count == 0, "A local disable must override global enablement"
         assert 2 not in bot.message_history
@@ -361,34 +818,174 @@ async def verify_flood_overrides(evidence):
         assert alerts[2].send.await_args.kwargs["embed"].title == "🚨 Flagged Message"
         assert members[2].timeout.await_count == 3
 
+        for invalid in (
+            "time_window_seconds: -1, message_threshold: 0, channel_threshold: 0",
+            "time_window_seconds: true, message_threshold: &toggle true, channel_threshold: *toggle",
+        ):
+            write_server(2, f"flood_detection: {{enabled: true, {invalid}}}\n")
+            await refresh()
+            bot.message_history.pop(2, None)
+            alerts[2].send.reset_mock()
+            await send(2, 10, 20)
+            assert alerts[2].send.await_count == 0, "Invalid local thresholds must inherit the global limits"
+            now += timedelta(seconds=6)
+            await send(2, 20)
+            alerts[2].send.assert_awaited_once()
+            assert alerts[2].send.await_args.kwargs["embed"].title == "🚨 Flood Detected"
+            await send(2, 10, 10, 10)
+            alerts[2].send.assert_awaited_once()
+
+        write_server(
+            2, "roles: {moderator: [9]}\n"
+            "keywords: {bio_and_message_keywords: {simple_keywords: [local-keyword]}}\n"
+            "flood_detection: {enabled: true, time_window_seconds: null, channel_threshold: 1}\n",
+        )
+        await refresh()
+        bot.message_history.pop(2, None)
+        alerts[2].send.reset_mock()
+        member = members[2]
+        member.roles = [NS(id=9)]
+        member.timeout.reset_mock()
+        await send(2, 10, content="review-keyword")
+        assert member.timeout.await_count == 0, "Invalid flood values must leave moderator exemptions intact"
+        member.roles = []
+        await send(2, 10, content="local-keyword")
+        now += timedelta(seconds=6)
+        await send(2, 10, 10)
+        assert [call.kwargs["embed"].title for call in alerts[2].send.await_args_list] == [
+            "🚨 Flagged Message", "🚨 Flood Detected",
+        ]
+        await send(2, 10)
+
         legacy_config = global_path.with_suffix(".json")
         legacy_keywords = global_path.with_name("keywords.json")
-        with patch.object(dm, "GLOBAL_CONFIG_FILE", str(global_path.with_name("missing.yaml"))), patch.object(
+        missing_yaml = global_path.with_name("missing.yaml")
+        with patch.object(dm, "GLOBAL_CONFIG_FILE", str(missing_yaml)), patch.object(
             dm, "LEGACY_CONFIG_FILE", str(legacy_config)
         ), patch.object(dm, "LEGACY_KEYWORDS_FILE", str(legacy_keywords)):
-            for override_map in (None, {"1": {"enabled": True, "time_window_seconds": 90000000000000}}):
-                legacy_config.write_text(json.dumps({
-                    "federated_guild_ids": [1], "action_alert_channels": {"1": 1},
-                    "flood_detection": {"enabled": True, "time_window_seconds": 5, "message_threshold": 2},
-                    "flood_detection_per_guild": override_map,
-                }), encoding="utf-8")
-                legacy_keywords.write_text("{}", encoding="utf-8")
-                bot.message_history.clear()
+            matching_keywords = json.dumps({
+                "global_keywords": {"bio_and_message_keywords": {"simple_keywords": ["legacy-keyword"]}},
+            })
+            legacy_guild = {"federated_guild_ids": [1], "action_alert_channels": {"1": 1}, "bot_owner_id": 77}
+            old_policy, old_rules = bot.config, await dm.load_keywords()
+            missing_yaml.mkdir()
+            legacy_config.write_text(json.dumps({**legacy_guild, "bot_owner_id": 88}), encoding="utf-8")
+            legacy_keywords.write_text(matching_keywords, encoding="utf-8")
+            await refresh()
+            assert bot.config is old_policy and await dm.load_keywords() is old_rules
+            missing_yaml.rmdir()
+            missing_yaml.write_text("last_review: 2026-02-31\n", encoding="utf-8")
+            unused_server_path = servers / "archive.yaml"
+            unused_server_path.mkdir()
+            legacy_config.write_text(json.dumps({**legacy_guild, "whitelisted_user_ids": None}), encoding="utf-8")
+            legacy_keywords.write_text(matching_keywords, encoding="utf-8")
+            active_config = bot.config
+            alerts[1].send.reset_mock()
+            await refresh()
+            assert bot.config is active_config
+            server_path = servers / "1.yaml"
+            original_server = server_path.read_bytes()
+            event = interaction(bot)
+            await ModCommands.add_bio_keyword.callback(ModCommands(bot), event, "legacy-added")
+            assert event.followup.send.await_args.args[0].startswith("✅")
+            assert server_path.read_bytes() == original_server
+            assert "legacy-added" in legacy_keywords.read_text(encoding="utf-8")
+            await send(1, 10, content="legacy-added")
+            alerts[1].send.assert_awaited_once()
+            assert alerts[1].send.await_args.kwargs["embed"].title == "🚨 Flagged Message"
+
+            edited = copy.deepcopy((await dm.load_keywords())["per_server_keywords"]["1"])
+            terms = edited["bio_and_message_keywords"]["simple_keywords"]
+            terms.append("saved-local")
+            await dm.save_keywords(edited, guild_id=1)
+            terms.append("unsaved-local")
+            active = (await dm.load_keywords())["per_server_keywords"]["1"]["bio_and_message_keywords"]["simple_keywords"]
+            assert active == ["legacy-added", "saved-local"]
+
+            reload_config = dm.reload_config
+
+            def replace_legacy_rule(old, new):
+                stat = legacy_keywords.stat()
+                replacement = legacy_keywords.with_suffix(".next")
+                replacement.write_bytes(legacy_keywords.read_bytes().replace(old, new))
+                os.utime(replacement, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+                replacement.replace(legacy_keywords)
+
+            async def replace_after_read():
+                loaded = await reload_config()
+                replace_legacy_rule(b"legacy-added", b"manual-added")
+                return loaded
+
+            event = interaction(bot)
+            with patch.object(dm, "reload_config", side_effect=replace_after_read):
+                await ModCommands.add_bio_keyword.callback(ModCommands(bot), event, "stale-edit")
+            assert "keywords config changed" in event.followup.send.await_args.args[0]
+            assert "manual-added" in legacy_keywords.read_text(encoding="utf-8")
+            evidence["legacy_keyword_snapshot"] = "A timestamp-preserving replacement rejected a stale edit and the saved cache owned its rules"
+
+            event = interaction(bot)
+            with write_alongside_edit(lambda: replace_legacy_rule(b"manual-added", b"staged-added")):
+                await ModCommands.add_bio_keyword.callback(ModCommands(bot), event, "staged-edit")
+            assert "keywords config changed" in event.followup.send.await_args.args[0]
+            assert "staged-added" in legacy_keywords.read_text(encoding="utf-8")
+            assert not list(legacy_keywords.parent.glob(".antiscam-*"))
+            evidence["keyword_commit_guard"] = "A change during serialization rejected the save and removed its temporary file"
+            unused_server_path.rmdir()
+            missing_yaml.unlink()
+
+            disabled = {"enabled": "false", "message_threshold": 1, "channel_threshold": 1}
+            boolean_counts = {"enabled": True, "message_threshold": True, "channel_threshold": True}
+            for payload, keyword in (
+                ({**legacy_guild, "federated_guild_ids": None}, "legacy-guild-list-keyword"),
+                ({**legacy_guild, "flood_detection": None}, "legacy-flood-keyword"),
+                ({**legacy_guild, "flood_detection": disabled}, "legacy-disabled-keyword"),
+                ({**legacy_guild, "flood_detection": boolean_counts}, "legacy-boolean-keyword"),
+            ):
+                legacy_config.write_text(json.dumps(payload), encoding="utf-8")
+                legacy_keywords.write_text(matching_keywords.replace("legacy-keyword", keyword), encoding="utf-8")
                 alerts[1].send.reset_mock()
                 await refresh()
-                await send(1, 10)
-                legacy_keywords.write_text(json.dumps({
-                    "global_keywords": {"bio_and_message_keywords": {"simple_keywords": ["legacy-keyword"]}},
-                }), encoding="utf-8")
-                await refresh()
-                await send(1, 20)
-                await send(1, 20, content="legacy-keyword")
-                assert [call.kwargs["embed"].title for call in alerts[1].send.await_args_list] == [
-                    "🚨 Flood Detected", "🚨 Flagged Message",
-                ]
+                await send(1, 10, content=keyword)
+                assert alerts[1].send.await_count == 1, keyword
+                assert alerts[1].send.await_args.kwargs["embed"].title == "🚨 Flagged Message", keyword
 
-    evidence["flood_overrides"] = "Guild enablement, inherited thresholds, pruning, and invalid window fallback verified"
-    evidence["legacy_flood_fallback"] = "Global flood detection and keyword refresh worked with null and oversized legacy maps"
+            legacy_config.write_text(json.dumps({
+                **legacy_guild,
+                "flood_detection": {"enabled": True, "time_window_seconds": 5, "message_threshold": 2},
+                "flood_detection_per_guild": {"1": {"enabled": True, "time_window_seconds": 90000000000000}},
+            }), encoding="utf-8")
+            legacy_keywords.write_text("{}", encoding="utf-8")
+            bot.message_history.clear()
+            alerts[1].send.reset_mock()
+            await refresh()
+            await send(1, 10)
+            legacy_keywords.write_text(matching_keywords, encoding="utf-8")
+            await refresh()
+            await send(1, 20)
+            await send(1, 20, content="legacy-keyword")
+            assert [call.kwargs["embed"].title for call in alerts[1].send.await_args_list] == [
+                "🚨 Flood Detected", "🚨 Flagged Message",
+            ]
+
+            add_global = OwnerCommands.add_global_bio_keyword
+            original_keywords = legacy_keywords.read_bytes()
+            pending = interaction(bot)
+            with write_alongside_edit(lambda: legacy_config.write_text("{}", encoding="utf-8")):
+                await add_global.callback(OwnerCommands(bot), pending, "staged legacy keyword")
+            assert "keywords config changed" in pending.followup.send.await_args.args[0]
+            assert legacy_keywords.read_bytes() == original_keywords
+            assert not list(legacy_keywords.parent.glob(".antiscam-*"))
+            evidence["legacy_keyword_authority_guard"] = "A federation change during staging blocked the keyword save"
+
+            revoked_owner = interaction(bot)
+            assert await add_global.checks[0](revoked_owner)
+            await add_global.callback(OwnerCommands(bot), revoked_owner, "revoked legacy keyword")
+            assert bot.config == {} and legacy_keywords.read_bytes() == original_keywords
+            assert "only be used by the bot owner" in revoked_owner.followup.send.await_args.args[0]
+            evidence["legacy_keyword_edit_permission"] = "A valid empty legacy config cleared the previous owner permission"
+
+    evidence["flood_overrides"] = "Invalid flood values inherit defaults and preserve server roles, alerts, and keywords"
+    evidence["legacy_flood_fallback"] = "Legacy flood value types, keyword refresh, and malformed config fallback verified"
 
 
 async def verify_run_confirmations(evidence):
@@ -467,20 +1064,19 @@ async def verify_onboarding_cancellation(evidence):
 async def verify(root, evidence):
     await dm.init_db()
     global_path = Path(dm.GLOBAL_CONFIG_FILE)
-    global_path.write_text('federated_guild_ids: [1, 2]\nglobal_keywords: {}\n')
+    global_path.write_text('federated_guild_ids: [1, 2]\nglobal_keywords: {suspicious_identity_tags: [HELP]}\n')
     server1 = Path(dm.SERVERS_CONFIG_DIR)/'1.yaml'
     server2 = Path(dm.SERVERS_CONFIG_DIR)/'2.yaml'
-    server1.write_text('guild_id: 1\nname: Test\nchannels:\n  action_alert: 123\nkeywords: {}\n')
+    server1.write_text('guild_id: 1\nname: Test\nchannels:\n  action_alert: 123\nroles:\n  moderator: [9]\nkeywords: {}\n')
     server2.write_text('guild_id: 2\nname: Other\nkeywords: {}\n')
     before = {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in (global_path, server2)}
     event = interaction()
     await ModCommands.add_bio_keyword.callback(ModCommands(NS()), event, 'spam')
     for p, original in before.items():
         assert (p.read_bytes(), p.stat().st_mtime_ns) == original
-    assert dm._read_yaml(str(server1))['channels']['action_alert'] == 123
-    cached = await dm.load_keywords()
-    proposed = copy.deepcopy(cached)
-    proposed['per_server_keywords']['1']['bio_and_message_keywords']['simple_keywords'].append('not saved')
+    assert YAML().load(server1)['channels']['action_alert'] == 123
+    proposed = copy.deepcopy((await dm.load_keywords())['per_server_keywords']['1'])
+    proposed['bio_and_message_keywords']['simple_keywords'].append('not saved')
     old = server1.read_bytes()
     with patch.object(dm.os, 'replace', side_effect=OSError('simulated disk failure')):
         try:
@@ -492,8 +1088,8 @@ async def verify(root, evidence):
     assert server1.read_bytes() == old
     assert 'not saved' not in (await dm.load_keywords())['per_server_keywords']['1']['bio_and_message_keywords']['simple_keywords']
     assert sorted(p.name for p in server1.parent.iterdir()) == ['1.yaml', '2.yaml']
-    global_edit = copy.deepcopy(await dm.load_keywords())
-    global_edit['global_keywords']['username_keywords']['substring'].append('global-spam')
+    global_edit = copy.deepcopy((await dm.load_keywords())['global_keywords'])
+    global_edit['username_keywords']['substring'].append('global-spam')
     await dm.save_keywords(global_edit)
     assert server1.read_bytes() == old
     evidence['scoped_saves'] = 'local/global edits touch only their own file; failed replace retains file/cache; no temp leftovers'
@@ -515,11 +1111,23 @@ async def verify(root, evidence):
     await fresh.followup.send.await_args.kwargs["view"].confirm.callback(fresh)
     rules = (await dm.load_keywords())["per_server_keywords"]["1"]["bio_and_message_keywords"]
     assert rules["regex_patterns"] == ["target", "replacement"]
-    evidence["regex_confirmation"] = "Changed entry refused, current entry updated after confirmation"
+
+    revoked = interaction()
+    await ModCommands.edit_local_regex_by_id.callback(mod_commands, revoked, 2, "revoked replacement")
+    revoked_view = revoked.followup.send.await_args.kwargs["view"]
+    server_before = server1.read_bytes()
+    revoked_server = server_before.replace(b"moderator: [9]", b"moderator: [8]")
+    server1.write_bytes(revoked_server)
+    await revoked_view.confirm.callback(revoked)
+    assert "required role" in revoked.followup.send.await_args.args[0]
+    assert server1.read_bytes() == revoked_server
+    server1.write_bytes(server_before)
+    await dm.reload_config()
+    evidence["regex_confirmation"] = "Changed entry refused, authorized edit applied, revoked moderator denied"
 
     keywords = copy.deepcopy(await dm.load_keywords())
     keywords['per_server_keywords']['1']['bio_and_message_keywords']['regex_patterns'] = ['example'+str(i)+'x'*120 for i in range(80)]
-    await dm.save_keywords(keywords, guild_id=1)
+    await dm.save_keywords(keywords['per_server_keywords']['1'], guild_id=1)
     listing = interaction()
     await ModCommands.list_keywords.callback(ModCommands(NS()), listing)
     view = listing.followup.send.await_args.kwargs['view']
@@ -637,7 +1245,7 @@ async def verify(root, evidence):
         blocked.set()
         await release.wait()
     async def fetch_ban(user):
-        if user.id in (22, 33):
+        if user.id in (22, 33, 44):
             raise missing()
         return NS(reason='existing')
     guild = NS(id=1, name='Test', fetch_ban=fetch_ban, ban=AsyncMock(), unban=unban)
@@ -662,6 +1270,28 @@ async def verify(root, evidence):
     assert Path(dm.FED_STATS_FILE).read_bytes() == previous_stats
     assert not list(root.glob('.antiscam-*'))
     evidence['stats_write_failure'] = 'enforcement retained; previous stats retained; no temporary files'
+
+    notice_started, release_notice = asyncio.Event(), asyncio.Event()
+
+    async def delayed_ban_notice(*, embed, **_kwargs):
+        if embed.title == "🛡️ Federated Ban Received":
+            notice_started.set()
+            await release_notice.wait()
+
+    bot.config["federation_notice_channels"] = {"1": 123}
+    bot.get_channel = {123: NS(send=delayed_ban_notice)}.get
+    reversed_user = NS(id=44, name="reversed")
+    banning = asyncio.create_task(process_federated_ban(
+        bot, guild, reversed_user, mod, "test", {"name": "Reason", "value": "test"}, True,
+    ))
+    try:
+        await asyncio.wait_for(notice_started.wait(), 2)
+        assert await asyncio.wait_for(process_federated_unban(bot, guild, reversed_user, mod, "test", True), 2)
+    finally:
+        release_notice.set()
+        await asyncio.wait_for(banning, 2)
+    assert (await dm.load_fed_stats())["1"]["bans_received_lifetime"] == 0
+    evidence["stalled_notice"] = "Unban and statistics completed in action order while ban notice delivery was stalled"
 
     await verify_moderation_events(evidence)
 
@@ -784,7 +1414,7 @@ async def main(artifact):
     sources = (
         "data_manager.py", "ui/views.py", "cogs/background_tasks.py", "cogs/event_listeners.py", "screening_handler.py",
         "utils/federation_handler.py", "utils/command_helpers.py", "utils/helpers.py", "cogs/mod_commands.py",
-        "cogs/owner_commands.py",
+        "cogs/owner_commands.py", "utils/checks.py", "antiscam.py", "config.py",
         "tests/e2e/verify_tightening.py",
     )
     evidence = {
@@ -797,6 +1427,7 @@ async def main(artifact):
             root = Path(directory)
             for name, value in {'DATA_DIR': str(root), 'DB_FILE': str(root/'bans.db'), 'GLOBAL_CONFIG_FILE': str(root/'global.yaml'),
                                 'SERVERS_CONFIG_DIR': str(root/'servers'), 'FED_STATS_FILE': str(root/'stats.json'),
+                                'LEGACY_CONFIG_FILE': str(root/'config.json'), 'LEGACY_KEYWORDS_FILE': str(root/'keywords.json'),
                                 '_config_cache': None, '_keywords_cache': None, '_config_cache_mtime': None, '_keywords_cache_mtime': None}.items():
                 stack.enter_context(patch.object(dm, name, value))
             await verify(root, evidence)

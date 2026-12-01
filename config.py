@@ -38,7 +38,6 @@ SCAM_SERVERS_FILE = os.path.join(DATA_DIR, "scam_servers.json")
 SYSTEM_PROMPT_FILE = os.path.join(DATA_DIR, "system_prompt.txt")
 
 stats_lock = asyncio.Lock()
-keywords_lock = asyncio.Lock()
 config_lock = asyncio.Lock()
 sync_status_lock = asyncio.Lock()
 

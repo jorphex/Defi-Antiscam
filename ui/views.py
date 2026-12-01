@@ -8,8 +8,8 @@ from datetime import datetime, timezone
 from config import logger
 import data_manager
 from utils.federation_handler import process_federated_ban, process_federated_unban
-from utils.command_helpers import MISSING_KEYWORDS, edit_regex_by_id, prepare_regex_edit, regex_patterns
-from utils.checks import check_moderator, federated_ban_block_reason
+from utils.command_helpers import MISSING_KEYWORDS, edit_regex_by_id, keyword_rules, prepare_regex_edit, regex_patterns
+from utils.checks import check_moderator, federated_ban_block_reason, moderator_denial
 from utils.helpers import DISCORD_REQUEST_ERRORS, get_delete_days_for_guild, truncate_audit_reason
 from utils.text_filters import test_text_against_regex
 
@@ -63,7 +63,10 @@ class TestCurrentRegexModal(RegexModal, title="Test Against Current Regex"):
         if keywords is None:
             await interaction.followup.send(MISSING_KEYWORDS, ephemeral=True)
             return
-        patterns = list(dict.fromkeys(regex_patterns(keywords, interaction.guild.id) + regex_patterns(keywords, None)))
+        patterns = list(dict.fromkeys(
+            pattern for guild_id in (interaction.guild.id, None)
+            for pattern in regex_patterns(keyword_rules(keywords, guild_id))
+        ))
         if not patterns:
             await interaction.followup.send("There are no regex patterns configured for this server or globally.", ephemeral=True)
             return
@@ -234,23 +237,33 @@ class FederatedAlertView(ModerationAlertView):
         if target_id is None:
             return
         guild = interaction.guild
-        await data_manager.record_onboarding_unban(guild.id, target_id)
         embed = interaction.message.embeds[0]
+        already_clear = False
         try:
-            await guild.unban(
-                discord.Object(id=target_id), reason="[Local Action] Federated ban reversed by local Moderator."
-            )
-        except discord.NotFound:
+            async with data_manager.ban_action_lock(target_id):
+                if not await check_moderator(interaction, followup=True):
+                    return
+                await data_manager.record_onboarding_unban(guild.id, target_id)
+                try:
+                    await guild.unban(
+                        discord.Object(id=target_id), reason="[Local Action] Federated ban reversed by local Moderator."
+                    )
+                except discord.NotFound as error:
+                    if error.code != 10026:
+                        raise
+                    already_clear = True
+                await data_manager.db_resolve_pending_unban(target_id, guild.id)
+        except DISCORD_REQUEST_ERRORS as error:
+            logger.exception("Failed to reverse federated ban for %s in %s", target_id, guild.id)
+            await interaction.followup.send(f"❌ An unexpected error occurred while unbanning: {error}", ephemeral=True)
+            return
+        if already_clear:
             await interaction.followup.send("This user is not currently banned in this server.", ephemeral=True)
             if "UPDATE:" not in (embed.description or ""):
                 embed.description = (
                     f"{embed.description or ''}\n\n**UPDATE:** Action attempted by {interaction.user.mention}, "
                     "but user was already unbanned."
                 )
-        except DISCORD_REQUEST_ERRORS as error:
-            logger.exception("Failed to reverse federated ban for %s in %s", target_id, guild.id)
-            await interaction.followup.send(f"❌ An unexpected error occurred while unbanning: {error}", ephemeral=True)
-            return
         else:
             embed.color = discord.Color.green()
             embed.description += f"\n\n**UPDATE:** User was unbanned from this server by {interaction.user.mention}."
@@ -269,10 +282,14 @@ class FederatedUnbanAlertView(ModerationAlertView):
         guild = interaction.guild
         delete_seconds = get_delete_days_for_guild(interaction.client, guild) * 86400
         try:
-            await guild.ban(
-                discord.Object(id=target_id), reason="[Local Action] Federated unban reversed by local Moderator.",
-                delete_message_seconds=delete_seconds,
-            )
+            async with data_manager.ban_action_lock(target_id):
+                if not await check_moderator(interaction, followup=True):
+                    return
+                await guild.ban(
+                    discord.Object(id=target_id), reason="[Local Action] Federated unban reversed by local Moderator.",
+                    delete_message_seconds=delete_seconds,
+                )
+                await data_manager.db_resolve_pending_unban(target_id, guild.id)
             embed = interaction.message.embeds[0]
             embed.color = discord.Color.orange()
             embed.description += f"\n\n**UPDATE:** User was re-banned in this server by {interaction.user.mention}."
@@ -329,6 +346,8 @@ class ConfirmGlobalBanView(ConfirmationView):
 
     @discord.ui.button(label="Confirm Global Ban", style=discord.ButtonStyle.danger)
     async def confirm(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not await check_moderator(interaction):
+            return
         self.disable_buttons()
         await interaction.response.edit_message(content="✅ **Confirmation received. Propagating global ban...**", embed=None, view=self)
 
@@ -371,6 +390,8 @@ class AlreadyBannedView(ConfirmationView):
 
     @discord.ui.button(label="Ban Locally Anyway", style=discord.ButtonStyle.danger)
     async def ban_locally(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not await check_moderator(interaction):
+            return
         self.disable_buttons()
         await interaction.response.edit_message(content="Applying local ban...", view=self)
 
@@ -393,29 +414,48 @@ class ConfirmGlobalUnbanView(ConfirmationView):
     cancel_message = "Global unban cancelled."
     cancel_clears_embed = True
 
-    def __init__(self, bot: 'AntiScamBot', author: discord.User, user_to_unban: discord.User, reason: str):
+    def __init__(self, bot: 'AntiScamBot', author: discord.User, user_to_unban: discord.User, reason: str, revision: str):
         super().__init__(author)
         self.bot = bot
         self.user_to_unban = user_to_unban
         self.reason = reason
+        self.revision = revision
 
     @discord.ui.button(label="Confirm Global Unban", style=discord.ButtonStyle.success)
     async def confirm(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not await check_moderator(interaction):
+            return
+        guild = interaction.guild
+        actor_id = interaction.user.id
+        was_cached = guild.get_member(actor_id) is not None
+
+        def permission_error():
+            member = guild.get_member(actor_id)
+            if member is None and not was_cached:
+                member = interaction.user
+            return moderator_denial(interaction, self.bot.config, member)
+
         self.disable_buttons()
         await interaction.response.edit_message(content="✅ **Confirmation received. Propagating global unban...**", embed=None, view=self)
 
-        guild = interaction.guild
         try:
-            removed = await process_federated_unban(
+            result = await process_federated_unban(
                 self.bot, guild, self.user_to_unban, interaction.user, self.reason, is_proactive_command=True,
+                expected_revision=self.revision, permission_error=permission_error,
             )
+        except data_manager.UnbanDenied as error:
+            await interaction.followup.send(f"❌ {error}", ephemeral=True)
+            return
         except Exception:
             logger.exception("Could not start global unban for %s", self.user_to_unban.id)
             await interaction.followup.send("❌ An unexpected error occurred during propagation. Check the logs.", ephemeral=True)
             return
 
-        if not removed:
-            await interaction.followup.send("There is no master ban for this user.", ephemeral=True)
+        if result is None:
+            await interaction.followup.send("The ban or pending unban changed. Run `/global-unban` again.", ephemeral=True)
+            return
+        if result.failed:
+            await interaction.followup.send(result.summary(), ephemeral=True)
             return
         await interaction.followup.send(f"✅ Global unban for **{self.user_to_unban.name}** processed.", ephemeral=True)
         channel_id = self.bot.config.get("federation_notice_channels", {}).get(str(guild.id))

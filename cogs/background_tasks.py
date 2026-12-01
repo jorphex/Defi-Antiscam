@@ -213,14 +213,11 @@ class BackgroundTasks(commands.Cog):
         try:
             config_before, keywords_before = data_manager.get_cache_revisions()
             try:
-                new_config = data_manager.load_federation_config(refresh=True)
-                if new_config:
+                new_config, _, _ = await data_manager.reload_config()
+                if new_config is not None:
                     self.bot.config = new_config
             finally:
                 screening_handler.prune_screening_caches(self.bot)
-            keywords_data = await data_manager.load_keywords(refresh=True)
-            if keywords_data:
-                self.bot.suspicious_identity_tags = keywords_data.get("global_keywords", {}).get("suspicious_identity_tags", [])
             self.bot.scam_server_ids = data_manager.load_scam_servers()
             config_after, keywords_after = data_manager.get_cache_revisions()
             if config_before != config_after:

@@ -26,7 +26,6 @@ class AntiScamBot(commands.Bot):
         self.pending_ai_actions = {}
         self.active_scans = {}
         self.bio_check_cache = {}
-        self.suspicious_identity_tags = []
         self.message_history = {}
         self.last_config_reload_at = None
         self.last_keywords_reload_at = None

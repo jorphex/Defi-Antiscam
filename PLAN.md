@@ -33,3 +33,13 @@ Verification artifacts are in `/tmp/antiscam-review-fixes.NuN4wz/`.
 - [x] Replay both legacy cases. Message screening and keyword refresh matched the original baseline. The regression, all 34 unit tests, Discord integration on discord.py 2.6.0 and 2.7.1, and Ruff passed.
 
 Verification artifacts are in `/tmp/antiscam-legacy-flood.CfKISz/`.
+
+## Consolidate the review fixes
+
+Keep the reproduced config, screening, and federation behavior. Remove repeated validation, redundant reads, and overlapping checks. Use the existing offline suites and prior replays as the baseline.
+
+- [x] Inventory the working diff and pin the starting source and evidence. The starting diff added 2,371 lines, including 720 lines of tests and 212 lines of completed review notes.
+- [x] Apply flood bounds during validation, edit only the chosen ruleset, and skip rule rereads for verified ban evidence. Owner reload read the global config once instead of three times.
+- [x] Fold three unit tests into existing Discord scenarios and remove overlapping cases. Keep isolated coverage for bio expiry, protected-target lookup failures, and other distinct behavior.
+- [x] Verify both Discord versions, Telegram integration, 31 unit tests, 56 moderation replays, Ruff, and the final diff. Results are in `/tmp/antiscam-loop-cleanup.hoD1yE/artifacts/results.json`.
+- [x] Share YAML reload validation across both views and run the legacy flood E2E case once. Seven before-and-after replays matched, both Discord integrations and 31 unit tests passed, and keeping the legacy map made the retained test fail. Results are in `/tmp/antiscam-yaml-reload-cleanup.CXDSqJ/artifacts/results.json`.
