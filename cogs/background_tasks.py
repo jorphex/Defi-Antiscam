@@ -211,11 +211,13 @@ class BackgroundTasks(commands.Cog):
     async def refresh_config_cache(self):
         """Periodically refresh config/keywords to pick up file edits without hot-path I/O."""
         try:
-            screening_handler.prune_screening_caches(self.bot)
             config_before, keywords_before = data_manager.get_cache_revisions()
-            new_config = data_manager.load_federation_config(refresh=True)
-            if new_config:
-                self.bot.config = new_config
+            try:
+                new_config = data_manager.load_federation_config(refresh=True)
+                if new_config:
+                    self.bot.config = new_config
+            finally:
+                screening_handler.prune_screening_caches(self.bot)
             keywords_data = await data_manager.load_keywords(refresh=True)
             if keywords_data:
                 self.bot.suspicious_identity_tags = keywords_data.get("global_keywords", {}).get("suspicious_identity_tags", [])

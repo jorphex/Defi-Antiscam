@@ -286,16 +286,30 @@ class FederatedUnbanAlertView(ModerationAlertView):
 
 class ConfirmationView(discord.ui.View):
     denied_message = "You cannot interact with this confirmation."
+    cancel_message = "Operation cancelled."
+    cancel_clears_embed = False
 
     def __init__(self, author: discord.User, timeout: float = 60):
         super().__init__(timeout=timeout)
         self.author = author
+        cancel = discord.ui.Button(label="Cancel", style=discord.ButtonStyle.secondary)
+        cancel.callback = self.cancel
+        self.add_item(cancel)
+
+    async def cancel(self, interaction: discord.Interaction):
+        self.disable_buttons()
+        options = {"embed": None} if self.cancel_clears_embed else {}
+        await interaction.response.edit_message(content=self.cancel_message, view=self, **options)
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        if interaction.user.id == self.author.id:
-            return True
-        await interaction.response.send_message(self.denied_message, ephemeral=True)
-        return False
+        if interaction.user.id != self.author.id:
+            await interaction.response.send_message(self.denied_message, ephemeral=True)
+            return False
+        # Another click can already be queued when the view stops.
+        if self.is_finished():
+            await interaction.response.send_message("This confirmation is already closed.", ephemeral=True)
+            return False
+        return True
 
     def disable_buttons(self):
         self.stop()
@@ -304,6 +318,9 @@ class ConfirmationView(discord.ui.View):
 
 
 class ConfirmGlobalBanView(ConfirmationView):
+    cancel_message = "Global ban cancelled."
+    cancel_clears_embed = True
+
     def __init__(self, bot: 'AntiScamBot', author: discord.User, user_to_ban: discord.User, reason: str):
         super().__init__(author)
         self.bot = bot
@@ -334,11 +351,6 @@ class ConfirmGlobalBanView(ConfirmationView):
         except Exception as e:
             await interaction.followup.send("❌ **Error:** An unexpected error occurred during propagation. Please check the logs.", ephemeral=True)
             logger.error(f"Error during proactive global ban propagation: {e}", exc_info=True)
-
-    @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary)
-    async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button):
-        self.disable_buttons()
-        await interaction.response.edit_message(content="Global ban cancelled.", embed=None, view=self)
 
 async def _ban_locally(bot, guild, user, reason) -> bool:
     try:
@@ -376,12 +388,11 @@ class AlreadyBannedView(ConfirmationView):
                    else "ℹ️ This user is already banned in this server.")
         await interaction.followup.send(message, ephemeral=True)
 
-    @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary)
-    async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button):
-        self.disable_buttons()
-        await interaction.response.edit_message(content="Operation cancelled.", view=self)
 
 class ConfirmGlobalUnbanView(ConfirmationView):
+    cancel_message = "Global unban cancelled."
+    cancel_clears_embed = True
+
     def __init__(self, bot: 'AntiScamBot', author: discord.User, user_to_unban: discord.User, reason: str):
         super().__init__(author)
         self.bot = bot
@@ -421,33 +432,25 @@ class ConfirmGlobalUnbanView(ConfirmationView):
             except discord.HTTPException:
                 logger.exception("Could not send global unban notice to %s", guild.id)
 
-    @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary)
-    async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button):
-        self.disable_buttons()
-        await interaction.response.edit_message(content="Global unban cancelled.", embed=None, view=self)
-        
+
 class ConfirmRunView(ConfirmationView):
     def __init__(self, author: discord.User, label: str, start_message: str):
         super().__init__(author)
         self.confirm.label = f"Confirm {label}"
         self.cancel_message = f"{label} cancelled."
         self.start_message = start_message
-        self.value = None
+        self.confirmed = False
 
     @discord.ui.button(label="Confirm", style=discord.ButtonStyle.danger)
     async def confirm(self, interaction: discord.Interaction, button: discord.ui.Button):
-        self.value = True
+        self.confirmed = True
         self.disable_buttons()
         await interaction.response.edit_message(content=self.start_message, view=self)
 
-    @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary)
-    async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button):
-        self.value = False
-        self.disable_buttons()
-        await interaction.response.edit_message(content=self.cancel_message, view=self)
-
 
 class ConfirmRegexEditView(ConfirmationView):
+    cancel_message = "Regex edit cancelled."
+
     def __init__(self, author, guild_id, index, original, pattern):
         super().__init__(author)
         self.guild_id = guild_id
@@ -475,13 +478,10 @@ class ConfirmRegexEditView(ConfirmationView):
         await interaction.response.edit_message(content="✅ Updating regex...", view=self)
         await edit_regex_by_id(interaction, self.guild_id, self.index, self.original, self.pattern)
 
-    @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary)
-    async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button):
-        self.disable_buttons()
-        await interaction.response.edit_message(content="Regex edit cancelled.", view=self)
-
 
 class OnboardView(ConfirmationView):
+    cancel_message = "Onboarding cancelled."
+    cancel_clears_embed = True
     denied_message = "You did not initiate this onboarding."
 
     def __init__(self, bot: 'AntiScamBot', author: discord.User):
@@ -504,6 +504,8 @@ class OnboardView(ConfirmationView):
         progress = None
         try:
             status = await data_manager.load_sync_status()
+            if self.is_finished():
+                return
             if guild.id in status["synced_guild_ids"]:
                 await interaction.followup.send("This server has already completed onboarding.", ephemeral=True)
                 return
@@ -544,11 +546,6 @@ class OnboardView(ConfirmationView):
                 await interaction.followup.send(message, ephemeral=True)
         finally:
             self.bot.active_onboarding.discard(guild.id)
-
-    @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary)
-    async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button):
-        self.disable_buttons()
-        await interaction.response.edit_message(content="Onboarding cancelled.", view=self, embed=None)
 
 
 class PaginatorView(discord.ui.View):
@@ -727,6 +724,9 @@ class AnnouncementModal(discord.ui.Modal, title="New System Announcement"):
         await interaction.followup.send(embed=report_embed, ephemeral=True)
 
 class ConfirmMassBanView(ConfirmationView):
+    cancel_message = "Mass ban cancelled."
+    cancel_clears_embed = True
+
     def __init__(self, bot: 'AntiScamBot', author: discord.User, target_ids: list[int], reason: str):
         super().__init__(author, timeout=120)
         self.bot = bot
@@ -792,12 +792,11 @@ class ConfirmMassBanView(ConfirmationView):
         if channel_id and (channel := self.bot.get_channel(channel_id)):
             await channel.send(embed=embed)
 
-    @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary)
-    async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button):
-        self.disable_buttons()
-        await interaction.response.edit_message(content="Mass ban cancelled.", embed=None, view=self)
 
 class ConfirmMassKickView(ConfirmationView):
+    cancel_message = "Mass kick cancelled."
+    cancel_clears_embed = True
+
     def __init__(self, bot: 'AntiScamBot', author: discord.User, target_ids: list[int], reason: str):
         super().__init__(author, timeout=120)
         self.bot = bot
@@ -839,8 +838,3 @@ class ConfirmMassKickView(ConfirmationView):
         channel_id = self.bot.config.get("action_alert_channels", {}).get(str(guild.id))
         if channel_id and (channel := guild.get_channel(channel_id)):
             await channel.send(embed=embed)
-
-    @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary)
-    async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button):
-        self.disable_buttons()
-        await interaction.response.edit_message(content="Mass kick cancelled.", embed=None, view=self)

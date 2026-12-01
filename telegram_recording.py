@@ -64,10 +64,9 @@ def event_record(chat, actor, group, event, rich, *, message=None, update_id=Non
     def urls(caption=False):
         if message is None:
             return []
-        parsed = message.parse_caption_entities() if caption else message.parse_entities()
-        found = [entity.url if entity.type == MessageEntity.TEXT_LINK else text
-                 for entity, text in parsed.items()
-                 if entity.type in (MessageEntity.URL, MessageEntity.TEXT_LINK)]
+        parse = message.parse_caption_entities if caption else message.parse_entities
+        parsed = parse(types=[MessageEntity.URL, MessageEntity.TEXT_LINK])
+        found = [entity.url if entity.type == MessageEntity.TEXT_LINK else text for entity, text in parsed.items()]
         found.extend(text_urls(message.caption if caption else message.text))
         return list(dict.fromkeys(found))
 

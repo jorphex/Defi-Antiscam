@@ -2,6 +2,7 @@
 
 import logging
 import re
+from functools import cached_property
 from pathlib import Path
 from typing import Annotated
 
@@ -48,6 +49,16 @@ class Keywords(ConfigModel):
     username_keywords: NameRules = Field(default_factory=NameRules)
     bio_and_message_keywords: ContentRules = Field(default_factory=ContentRules)
     bio_keywords: BioRules | None = None
+
+    @cached_property
+    def rules_by_field(self) -> dict[str, dict]:
+        """Serialize rules once per validated configuration."""
+        message = self.bio_and_message_keywords.model_dump()
+        return {
+            "name": self.username_keywords.model_dump(),
+            "message": message,
+            "bio": message if self.bio_keywords is None else self.bio_keywords.model_dump(),
+        }
 
 
 class Screening(ConfigModel):

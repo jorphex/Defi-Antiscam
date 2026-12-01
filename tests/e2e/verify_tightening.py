@@ -7,7 +7,7 @@ import argparse
 import asyncio
 from contextlib import ExitStack
 import copy
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 import hashlib
 from pathlib import Path
@@ -25,8 +25,9 @@ import data_manager as dm
 from cogs import background_tasks as bg
 from cogs.event_listeners import EventListeners
 from cogs.mod_commands import ModCommands
+from cogs.owner_commands import OwnerCommands
 from screening_handler import run_full_scan
-from ui.views import LookupPaginatorView
+from ui.views import LookupPaginatorView, OnboardView
 from utils.federation_handler import process_federated_ban, process_federated_unban
 
 
@@ -271,6 +272,196 @@ async def verify_bulk_transport_recovery(evidence):
     assert await dm.db_get_ban(333) is None and dm.is_user_whitelisted(333, bot.config)
     assert "Federated unbans applied: **1**" in event.followup.send.await_args.args[0]
     evidence["bulk_transport_recovery"] = "Mass kick and whitelist unban continued after transport errors without replay"
+
+
+async def verify_flood_overrides(evidence):
+    global_path = Path(dm.GLOBAL_CONFIG_FILE)
+    servers = Path(dm.SERVERS_CONFIG_DIR)
+    defaults = (
+        "defaults:\n  flood_detection:\n    enabled: true\n"
+        "    time_window_seconds: 5\n    message_threshold: 3\n    channel_threshold: 2\n"
+    )
+    global_path.write_text(defaults, encoding="utf-8")
+
+    def write_server(guild_id, flood=""):
+        config = f"guild_id: {guild_id}\nchannels:\n  action_alert: {guild_id}\n"
+        (servers / f"{guild_id}.yaml").write_text(config + flood, encoding="utf-8")
+
+    write_server(1)
+    write_server(2, "flood_detection: {enabled: false}\n")
+    write_server(3, "flood_detection: {message_threshold: 2}\n")
+    now = datetime.now(timezone.utc)
+    bot = NS(config=dm.load_federation_config(refresh=True), message_history={}, bio_check_cache={},
+             fetch_user=AsyncMock(return_value=NS(bio=None)), llm_client=None)
+    cog = EventListeners(bot)
+    alerts = {}
+    members = {}
+    for guild_id in (1, 2, 3):
+        alerts[guild_id] = NS(send=AsyncMock())
+        guild = NS(id=guild_id, get_channel_or_thread={guild_id: alerts[guild_id]}.get)
+        members[guild_id] = Mock(spec=discord.Member, id=123, guild=guild, bot=False, roles=[],
+                                 mention="<@123>", created_at=now, timeout=AsyncMock(), _user=NS(bio=None))
+
+    async def send(guild_id, *channels, content="ordinary chat"):
+        member = members[guild_id]
+        for channel_id in channels:
+            await cog.on_message(NS(id=channel_id, content=content, author=member, guild=member.guild,
+                                    channel=NS(id=channel_id, mention=f"<#{channel_id}>"), delete=AsyncMock()))
+
+    with patch("screening_handler.datetime", wraps=datetime) as clock, patch.object(dm, "load_scam_servers", return_value=[]):
+        clock.now.side_effect = lambda tz: now
+        refresh = bg.BackgroundTasks(bot).refresh_config_cache
+        await send(2, 10, 20, 20)
+        assert alerts[2].send.await_count == 0, "A local disable must override global enablement"
+        assert 2 not in bot.message_history
+
+        await send(1, 10)
+        await send(3, 10)
+        now += timedelta(seconds=1)
+        await send(3, 10)
+        alerts[3].send.assert_not_awaited()
+        write_server(3, "flood_detection: {message_threshold: 2, time_window_seconds: 12}\n")
+        now += timedelta(seconds=12)
+        await refresh()
+        assert set(bot.message_history) == {3}, "Use each guild's new window when pruning after reload"
+        assert len(bot.message_history[3][members[3].id]) == 1
+        await send(3, 20)
+        assert alerts[3].send.await_args.kwargs["embed"].title == "🚨 Flood Detected"
+        members[3].timeout.assert_awaited_once()
+
+        await send(1, 10, 20)
+        alerts[1].send.assert_not_awaited()
+        await send(1, 20)
+        assert alerts[1].send.await_args.kwargs["embed"].title == "🚨 Flood Detected"
+        members[1].timeout.assert_awaited_once()
+
+        global_path.write_text(defaults.replace("enabled: true", "enabled: false"), encoding="utf-8")
+        write_server(2, "flood_detection: {enabled: true, channel_threshold: 1}\n")
+        await refresh()
+        await send(1, 10, 20, 20)
+        alerts[1].send.assert_awaited_once()
+        await send(2, 10, 10)
+        alerts[2].send.assert_not_awaited()
+        await send(2, 10)
+        assert alerts[2].send.await_args.kwargs["embed"].title == "🚨 Flood Detected"
+        members[2].timeout.assert_awaited_once()
+
+        await send(2, 10, 10)
+        now += timedelta(seconds=6)
+        global_path.write_text(
+            defaults.replace("enabled: true", "enabled: false").replace("time_window_seconds: 5", "time_window_seconds: 7")
+            + "global_keywords:\n  bio_and_message_keywords:\n    simple_keywords: [review-keyword]\n",
+            encoding="utf-8",
+        )
+        write_server(2, "flood_detection: {enabled: true, channel_threshold: 1, time_window_seconds: 90000000000000}\n")
+        await refresh()
+        await send(2, 10)
+        assert alerts[2].send.await_count == 2, "An invalid local window must inherit the configured global window"
+        await send(2, 10, content="review-keyword")
+        assert alerts[2].send.await_args.kwargs["embed"].title == "🚨 Flagged Message"
+        assert members[2].timeout.await_count == 3
+
+        legacy_config = global_path.with_suffix(".json")
+        legacy_keywords = global_path.with_name("keywords.json")
+        with patch.object(dm, "GLOBAL_CONFIG_FILE", str(global_path.with_name("missing.yaml"))), patch.object(
+            dm, "LEGACY_CONFIG_FILE", str(legacy_config)
+        ), patch.object(dm, "LEGACY_KEYWORDS_FILE", str(legacy_keywords)):
+            for override_map in (None, {"1": {"enabled": True, "time_window_seconds": 90000000000000}}):
+                legacy_config.write_text(json.dumps({
+                    "federated_guild_ids": [1], "action_alert_channels": {"1": 1},
+                    "flood_detection": {"enabled": True, "time_window_seconds": 5, "message_threshold": 2},
+                    "flood_detection_per_guild": override_map,
+                }), encoding="utf-8")
+                legacy_keywords.write_text("{}", encoding="utf-8")
+                bot.message_history.clear()
+                alerts[1].send.reset_mock()
+                await refresh()
+                await send(1, 10)
+                legacy_keywords.write_text(json.dumps({
+                    "global_keywords": {"bio_and_message_keywords": {"simple_keywords": ["legacy-keyword"]}},
+                }), encoding="utf-8")
+                await refresh()
+                await send(1, 20)
+                await send(1, 20, content="legacy-keyword")
+                assert [call.kwargs["embed"].title for call in alerts[1].send.await_args_list] == [
+                    "🚨 Flood Detected", "🚨 Flagged Message",
+                ]
+
+    evidence["flood_overrides"] = "Guild enablement, inherited thresholds, pruning, and invalid window fallback verified"
+    evidence["legacy_flood_fallback"] = "Global flood detection and keyword refresh worked with null and oversized legacy maps"
+
+
+async def verify_run_confirmations(evidence):
+    for command in (ModCommands.scanallmembers, OwnerCommands.zsync_origin_bans):
+        for first in ("Confirm", "Cancel"):
+            event = interaction()
+            guild = event.guild
+            guild.member_count = 1
+            guild.fetch_ban = AsyncMock(side_effect=missing())
+            guild.ban = AsyncMock()
+            bot = NS(active_scans={}, config={}, get_guild={guild.id: guild}.get)
+            event.channel = NS(send=AsyncMock(return_value=NS(edit=AsyncMock())))
+            dispatched = []
+            clicks = []
+
+            async def prompt(*args, view, **kwargs):
+                buttons = sorted(view.children, key=lambda button: not button.label.startswith(first))
+                for button in buttons:
+                    click = interaction()
+                    click.data = {"custom_id": button.custom_id, "component_type": 2}
+                    clicks.append(click)
+                    dispatched.append(view._dispatch_item(button, click))
+                assert all(dispatched)
+
+            event.response.send_message.side_effect = prompt
+            event.followup.send.side_effect = prompt
+            with patch("screening_handler.run_full_scan", new_callable=AsyncMock) as scan, patch.object(
+                dm, "db_get_all_bans", new_callable=AsyncMock, return_value={"123": {"origin_guild_id": guild.id}}
+            ):
+                if command is ModCommands.scanallmembers:
+                    await command.callback(ModCommands(bot), event)
+                else:
+                    await command.callback(OwnerCommands(bot), event)
+                await asyncio.gather(*dispatched, *bot.active_scans.values())
+
+            assert scan.await_count + guild.ban.await_count == (first == "Confirm")
+            clicks[0].response.edit_message.assert_awaited_once()
+            clicks[1].response.edit_message.assert_not_awaited()
+            clicks[1].response.send_message.assert_awaited_once_with("This confirmation is already closed.", ephemeral=True)
+
+    evidence["run_confirmations"] = "Queued Confirm and Cancel clicks preserved the first action for scans and origin syncs"
+
+
+async def verify_onboarding_cancellation(evidence):
+    begin, cancel = interaction(), interaction()
+    begin.channel = NS(send=AsyncMock(return_value=NS(edit=AsyncMock())))
+    begin.message = NS(edit=AsyncMock())
+    bot = NS(active_onboarding=set())
+    view = OnboardView(bot, begin.user)
+    begin_button, cancel_button = view.children
+    for event, button in ((begin, begin_button), (cancel, cancel_button)):
+        event.data = {"custom_id": button.custom_id, "component_type": 2}
+
+    reading_status, release_status = asyncio.Event(), asyncio.Event()
+
+    async def load_status():
+        reading_status.set()
+        await release_status.wait()
+        return {"synced_guild_ids": []}
+
+    with patch("ui.views.check_moderator", new_callable=AsyncMock, return_value=True), patch.object(
+        dm, "load_sync_status", side_effect=load_status
+    ), patch("utils.onboarding.run_onboarding", new_callable=AsyncMock, return_value={}) as run:
+        task = view._dispatch_item(begin_button, begin)
+        await asyncio.wait_for(reading_status.wait(), timeout=1)
+        await view._dispatch_item(cancel_button, cancel)
+        release_status.set()
+        await task
+        run.assert_not_awaited()
+
+    cancel.response.edit_message.assert_awaited_once_with(content="Onboarding cancelled.", view=view, embed=None)
+    assert not bot.active_onboarding
+    evidence["onboarding_cancel"] = "Cancellation during the status read prevented onboarding and released the reservation"
 
 
 async def verify(root, evidence):
@@ -584,6 +775,9 @@ async def verify(root, evidence):
 
 
     await verify_bulk_transport_recovery(evidence)
+    await verify_flood_overrides(evidence)
+    await verify_run_confirmations(evidence)
+    await verify_onboarding_cancellation(evidence)
 
 
 async def main(artifact):

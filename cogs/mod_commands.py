@@ -207,8 +207,8 @@ class ModCommands(commands.Cog):
         await interaction.response.send_message(
             f"Scan all **{member_count}** members?", view=view, ephemeral=True,
         )
-        await view.wait()
-        if view.value is True:
+        timed_out = await view.wait()
+        if view.confirmed:
             guild_id = interaction.guild.id
             if guild_id in self.bot.active_scans:
                 await interaction.edit_original_response(content="A scan is already in progress for this server.", view=None)
@@ -216,7 +216,7 @@ class ModCommands(commands.Cog):
             task = asyncio.create_task(screening_handler.run_full_scan(self.bot, interaction))
             self.bot.active_scans[guild_id] = task
             task.add_done_callback(lambda _: self.bot.active_scans.pop(guild_id))
-        elif view.value is None:
+        elif timed_out:
             try:
                 await interaction.edit_original_response(content="Scan timed out.", view=None)
             except discord.NotFound:

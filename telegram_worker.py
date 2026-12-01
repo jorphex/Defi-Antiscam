@@ -131,9 +131,10 @@ def _rule_matches(text, rulesets):
                 split = split_urls(normalized)
             prose, urls = split
             hits.extend(check_text_for_keywords(prose, rules, label, evidence=excerpts))
-            url_rules = {"regex_patterns": url_patterns, "whitelisted_domains_regex": rules["whitelisted_domains_regex"]}
-            for url in urls:
-                hits.extend(check_text_for_keywords(url, url_rules, label + " bio URL", evidence=excerpts))
+            if url_patterns:
+                url_rules = {"regex_patterns": url_patterns, "whitelisted_domains_regex": rules["whitelisted_domains_regex"]}
+                for url in urls:
+                    hits.extend(check_text_for_keywords(url, url_rules, label + " bio URL", evidence=excerpts))
     return list(dict.fromkeys(hits)), excerpts.values()
 
 
@@ -249,13 +250,12 @@ class TelegramScreening:
         if channel and actor.id == chat.id and settings.skip_admins:
             decision.update(verdict="skipped", skip_reason="anonymous_admin")
             return
-        rulesets = [("Local", group.keywords.model_dump())]
+        rulesets = [("Local", group.keywords.rules_by_field)]
         if group.use_global_keywords:
-            rulesets.append(("Global", self.configs.global_keywords.model_dump()))
+            rulesets.append(("Global", self.configs.global_keywords.rules_by_field))
         field_rules = {
-            "name": [(label, rules["username_keywords"]) for label, rules in rulesets],
-            "message": [(label, rules["bio_and_message_keywords"]) for label, rules in rulesets],
-            "bio": [(label, rules["bio_keywords"] or rules["bio_and_message_keywords"]) for label, rules in rulesets],
+            field: [(label, rules[field]) for label, rules in rulesets]
+            for field in ("name", "message", "bio")
         }
         check_name = settings.names and any(rules["substring"] or rules["smart"] for _, rules in field_rules["name"])
 

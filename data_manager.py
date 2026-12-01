@@ -6,7 +6,7 @@ import logging
 import hashlib
 import asyncio
 import tempfile
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from weakref import WeakValueDictionary
 import aiosqlite
 from typing import Optional
@@ -33,6 +33,7 @@ from config import (
 
 logger = logging.getLogger()
 DB_FILE = os.path.join(DATA_DIR, "antiscam.db")
+DEFAULT_FLOOD_WINDOW_SECONDS = 5
 INSERT_BAN = """
     INSERT OR IGNORE INTO bans
         (user_id, username, reason, origin_guild_id, origin_guild_name, moderator_id, timestamp, bio_at_import)
@@ -74,7 +75,7 @@ class LlmSettingsModel(BaseModel):
 
 class FloodDetectionModel(BaseModel):
     enabled: bool = False
-    time_window_seconds: int = 5
+    time_window_seconds: int = DEFAULT_FLOOD_WINDOW_SECONDS
     message_threshold: int = 5
     channel_threshold: int = 2
 
@@ -334,6 +335,16 @@ def is_user_whitelisted(user_id: int | str, config: Optional[dict] = None) -> bo
 
 # --- CONFIG & KEYWORDS ---
 
+def _discard_invalid_flood_window(settings: dict, source: str) -> None:
+    if "time_window_seconds" not in settings:
+        return
+    try:
+        timedelta(seconds=settings["time_window_seconds"])
+    except (OverflowError, TypeError, ValueError):
+        del settings["time_window_seconds"]
+        logger.warning("Ignoring invalid flood detection time_window_seconds in %s", source)
+
+
 def load_federation_config(*, refresh: bool = False):
     global _config_cache, _config_cache_mtime, _config_cache_source
     if _config_cache is not None and not refresh:
@@ -349,6 +360,10 @@ def load_federation_config(*, refresh: bool = False):
         legacy = _load_legacy_json(LEGACY_CONFIG_FILE)
         if legacy is not None:
             logger.warning("Loaded legacy config JSON. Migrate to YAML for full functionality.")
+            # The per-server map is built from validated server YAML.
+            legacy.pop("flood_detection_per_guild", None)
+            if isinstance(flood := legacy.get("flood_detection"), dict):
+                _discard_invalid_flood_window(flood, LEGACY_CONFIG_FILE)
             _config_cache = legacy
             _config_cache_mtime = _legacy_mtime(LEGACY_CONFIG_FILE)
             _config_cache_source = "legacy"
@@ -358,12 +373,16 @@ def load_federation_config(*, refresh: bool = False):
 
     server_models = _load_server_configs()
     defaults = global_model.defaults
+    flood_defaults = defaults.flood_detection.model_dump()
+    _discard_invalid_flood_window(flood_defaults, GLOBAL_CONFIG_FILE)
+    flood_defaults.setdefault("time_window_seconds", DEFAULT_FLOOD_WINDOW_SECONDS)
     config = {
         **global_model.model_dump(exclude={"defaults", "global_keywords"}),
         "federated_guild_ids": global_model.federated_guild_ids or [server.guild_id for server in server_models],
         "timeout_duration_minutes_default": defaults.timeout_duration_minutes,
         "delete_messages_on_ban_days_default": defaults.delete_messages_on_ban_days,
-        "flood_detection": defaults.flood_detection.model_dump(),
+        "flood_detection": flood_defaults,
+        "flood_detection_per_guild": {},
         "llm_settings": {"defaults": defaults.llm_settings.model_dump(), "per_guild_settings": {}},
         "timeout_duration_minutes_per_guild": {},
         "delete_messages_on_ban_days_per_guild": {},
@@ -375,6 +394,11 @@ def load_federation_config(*, refresh: bool = False):
 
     for server in server_models:
         guild_id_str = str(server.guild_id)
+        if server.flood_detection is not None:
+            overrides = server.flood_detection.model_dump(exclude_unset=True)
+            _discard_invalid_flood_window(overrides, f"server {guild_id_str}")
+            if overrides:
+                config["flood_detection_per_guild"][guild_id_str] = {**flood_defaults, **overrides}
         if server.timeouts.minutes is not None:
             config["timeout_duration_minutes_per_guild"][guild_id_str] = server.timeouts.minutes
         if server.timeouts.delete_messages_days is not None:

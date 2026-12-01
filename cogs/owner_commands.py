@@ -296,9 +296,18 @@ class OwnerCommands(commands.Cog):
         await interaction.followup.send("✅ **Starting historical backfill.** This is a complex operation and may take several minutes. Progress is being updated in the channel above.", ephemeral=True)
     
         config = self.bot.config
+        bot_id = self.bot.user.id
         bot_owner_id = config.get("bot_owner_id")
         potential_bans = {}
         unbanned_users = set()
+
+        def authorized(moderator, guild_id):
+            if moderator.id == bot_id:
+                return True
+            if moderator.bot or not isinstance(moderator, discord.Member):
+                return False
+            roles = config.get("moderator_roles_per_guild", {}).get(str(guild_id), [])
+            return any(role.id in roles for role in moderator.roles)
 
         ninety_days_ago = datetime.now(timezone.utc) - timedelta(days=90)
     
@@ -314,18 +323,10 @@ class OwnerCommands(commands.Cog):
                     moderator = entry.user
                     target_user = entry.target
 
-                    if target_user.id == self.bot.user.id or (bot_owner_id and target_user.id == bot_owner_id):
+                    if target_user.id in (bot_id, bot_owner_id):
                         continue
 
-                    is_authorized = False
-                    if moderator.id == self.bot.user.id:
-                        is_authorized = True
-                    elif not moderator.bot and isinstance(moderator, discord.Member):
-                        whitelisted_mod_roles = config.get("moderator_roles_per_guild", {}).get(str(guild.id), [])
-                        if any(role.id in whitelisted_mod_roles for role in moderator.roles):
-                            is_authorized = True
-                
-                    if is_authorized:
+                    if authorized(moderator, guild.id):
                         potential_bans[target_user.id] = (
                             str(target_user.id),
                             target_user.name,
@@ -339,16 +340,7 @@ class OwnerCommands(commands.Cog):
             
                 await progress_message.edit(content=f"⏳ **Phase 2/4:** Processing unban logs for **{guild.name}**...")
                 async for entry in guild.audit_logs(action=discord.AuditLogAction.unban, after=ninety_days_ago, limit=None):
-                    moderator = entry.user
-                    is_authorized = False
-                    if moderator.id == self.bot.user.id:
-                        is_authorized = True
-                    elif not moderator.bot and isinstance(moderator, discord.Member):
-                        whitelisted_mod_roles = config.get("moderator_roles_per_guild", {}).get(str(guild.id), [])
-                        if any(role.id in whitelisted_mod_roles for role in moderator.roles):
-                            is_authorized = True
-                
-                    if is_authorized:
+                    if authorized(entry.user, guild.id):
                         unbanned_users.add(entry.target.id)
 
             except discord.Forbidden:
@@ -413,7 +405,7 @@ class OwnerCommands(commands.Cog):
         )
         await view.wait()
 
-        if view.value is not True:
+        if not view.confirmed:
             return
 
         progress_message = await interaction.channel.send("🔍 **Sync starting...** Checking ban list against origin servers.")

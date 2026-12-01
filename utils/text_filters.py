@@ -88,25 +88,22 @@ def check_text_for_keywords(text_to_check: str, ruleset: dict, regex_source_labe
 
     text_to_check = exclude_trusted_urls(text_to_check, ruleset.get("whitelisted_domains_regex", []))
 
-    triggered = []
-    normalized_source = unidecode(text_to_check)
-    normalized_text = normalized_source.lower()
-
-    # --- Substring/Simple Keywords (Aggressive Match) ---
     substring_keywords = ruleset.get("substring", []) + ruleset.get("simple_keywords", [])
-    for keyword in substring_keywords:
-        start = normalized_text.find(keyword.lower())
-        if start >= 0:
-            triggered.append(keyword)
-            _remember_excerpt(evidence, keyword, normalized_source, start, start + len(keyword))
-
-    # --- Smart/Whole Word Keywords (Precise Match) ---
     smart_keywords = ruleset.get("smart", [])
-    for keyword in smart_keywords:
-        pattern = r'\b' + re.escape(keyword.lower()) + r'\b'
-        if match := re.search(pattern, normalized_text):
-            triggered.append(keyword)
-            _remember_excerpt(evidence, keyword, normalized_source, *match.span())
+    triggered = []
+    if substring_keywords or smart_keywords:
+        normalized_source = unidecode(text_to_check)
+        normalized_text = normalized_source.lower()
+        for keyword in substring_keywords:
+            start = normalized_text.find(keyword.lower())
+            if start >= 0:
+                triggered.append(keyword)
+                _remember_excerpt(evidence, keyword, normalized_source, start, start + len(keyword))
+        for keyword in smart_keywords:
+            pattern = r'\b' + re.escape(keyword.lower()) + r'\b'
+            if match := re.search(pattern, normalized_text):
+                triggered.append(keyword)
+                _remember_excerpt(evidence, keyword, normalized_source, *match.span())
 
     triggered.extend(test_text_against_regex(
         text_to_check, ruleset.get("regex_patterns", []), regex_source_label, evidence=evidence,

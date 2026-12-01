@@ -129,25 +129,30 @@ def _format_trigger_value(triggered_keywords: list[str]) -> str:
     return truncate_audit_reason(", ".join(dict.fromkeys(triggered_keywords)), MAX_TRIGGER_FIELD_LENGTH)
 
 
+def _flood_settings(config: dict, guild_id: int) -> dict:
+    return config.get("flood_detection_per_guild", {}).get(str(guild_id), config.get("flood_detection", {}))
+
+
 def check_for_flood(bot: 'AntiScamBot', message: discord.Message) -> bool:
     """
     Checks if a user's message constitutes a flood based on configured thresholds.
     Returns True if a flood is detected, False otherwise.
     """
-    flood_config = bot.config.get("flood_detection", {})
+    guild_id = message.guild.id
+    flood_config = _flood_settings(bot.config, guild_id)
     if not flood_config.get("enabled", False):
         return False
 
     now = datetime.now(timezone.utc)
     user_id = message.author.id
-    guild_id = message.guild.id
     
     # Get or create the history for the user in the specific guild
     guild_history = bot.message_history.setdefault(guild_id, {})
     user_history = guild_history.setdefault(user_id, deque())
 
     # 1. Clean up old message entries from the user's history
-    time_window = timedelta(seconds=flood_config.get("time_window_seconds", 5))
+    window_seconds = flood_config.get("time_window_seconds", data_manager.DEFAULT_FLOOD_WINDOW_SECONDS)
+    time_window = timedelta(seconds=window_seconds)
     while user_history and now - user_history[0][0] > time_window:
         user_history.popleft()
             
@@ -173,8 +178,9 @@ def prune_screening_caches(bot: 'AntiScamBot') -> None:
     for key, checked_at in list(bot.bio_check_cache.items()):
         if now - checked_at >= BIO_CHECK_INTERVAL:
             del bot.bio_check_cache[key]
-    window = timedelta(seconds=bot.config.get("flood_detection", {}).get("time_window_seconds", 5))
     for guild_id, users in list(bot.message_history.items()):
+        settings = _flood_settings(bot.config, guild_id)
+        window = timedelta(seconds=settings.get("time_window_seconds", data_manager.DEFAULT_FLOOD_WINDOW_SECONDS))
         for user_id, history in list(users.items()):
             while history and now - history[0][0] > window:
                 history.popleft()
