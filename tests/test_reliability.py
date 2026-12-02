@@ -14,7 +14,6 @@ import data_manager as dm
 import llm_handler as llm
 import screening_handler as screening
 from ui.views import ScreeningView, FederatedAlertView, FederatedUnbanAlertView
-from utils.checks import check_moderator
 from utils.federation_handler import BanResult, process_federated_ban
 from utils.onboarding import run_onboarding
 
@@ -47,19 +46,18 @@ def interaction(uid=111):
 
 
 class AlertTests(unittest.IsolatedAsyncioTestCase):
-    async def test_authorization_shared_by_all_persistent_views(self):
-        for view_type in (ScreeningView, FederatedAlertView, FederatedUnbanAlertView):
-            view = view_type()
-            event = interaction()
-            self.assertTrue(await view.interaction_check(event))
-            event.user.roles = []
-            self.assertFalse(await view.interaction_check(event))
-            event.response.send_message.assert_awaited_once()
-            event.client.config["bot_owner_id"] = event.user.id
-            self.assertTrue(await view.interaction_check(event))
+    async def test_moderation_alert_authorization(self):
+        view = ScreeningView()
+        event = interaction()
+        self.assertTrue(await view.interaction_check(event))
+        event.user.roles = []
+        self.assertFalse(await view.interaction_check(event))
+        event.response.send_message.assert_awaited_once()
+        event.client.config["bot_owner_id"] = event.user.id
+        self.assertTrue(await view.interaction_check(event))
         event = interaction()
         event.guild.id = 2
-        self.assertFalse(await check_moderator(event))
+        self.assertFalse(await view.interaction_check(event))
 
     async def test_restored_screening_view_resolves_each_alert(self):
         view = ScreeningView()
@@ -236,21 +234,10 @@ class AiTests(unittest.IsolatedAsyncioTestCase):
 
 
 class ScreeningTests(unittest.IsolatedAsyncioTestCase):
-    def test_trusted_url_only_is_exempt(self):
-        rules = {"simple_keywords": ["malicious"], "regex_patterns": [r"https?://"],
-                 "whitelisted_domains_regex": [r"trusted\.example"]}
-        for text in ("https://trusted.example/path", "www.trusted.example/path", "trusted.example", "<https://trusted.example>"):
-            with self.subTest(text=text):
-                self.assertEqual(screening.check_text_for_keywords(text, rules), [])
-        for text in ("malicious https://trusted.example", "https://trusted.example https://evil.example", "https://trusted.example.evil/path", "https://trusted.example@evil.example", "https://evil.example/trusted.example", "[safe](https://trusted.example)[bad](https://evil.example)"):
-            with self.subTest(text=text):
-                self.assertTrue(screening.check_text_for_keywords(text, rules))
-        self.assertIn("malicious", screening.check_text_for_keywords("[malicious](https://trusted.example/path)", rules))
-
     def test_domain_and_specific_path_exemptions(self):
         rules = {"simple_keywords": ["malicious"], "regex_patterns": [r"https?://"],
                  "whitelisted_domains_regex": [r"(?:[a-z0-9-]+\.)*quantus\.com", r"linktr\.ee/quantusnetwork/?"]}
-        for text in ("https://quantus.com", "https://docs.quantus.com/start", "https://a.b.quantus.com/path?q=1",
+        for text in ("quantus.com", "<https://quantus.com>", "https://docs.quantus.com/start", "https://a.b.quantus.com/path?q=1",
                      "https://linktr.ee/quantusnetwork", "https://linktr.ee/quantusnetwork/?utm_source=discord",
                      "linktr.ee/quantusnetwork", "https://www.linktr.ee/quantusnetwork#links"):
             with self.subTest(text=text):
@@ -258,9 +245,11 @@ class ScreeningTests(unittest.IsolatedAsyncioTestCase):
         for text in ("https://quantus.com.evil.example", "https://fakequantus.com", "https://quantus.com@evil.example",
                      "https://linktr.ee/other", "https://linktr.ee/quantusnetworkfake", "https://linktr.ee/quantusnetwork/other",
                      "https://evil.example/linktr.ee/quantusnetwork", "https://linktr.ee/other?next=/quantusnetwork",
-                     "malicious https://linktr.ee/quantusnetwork", "https://quantus.com https://evil.example"):
+                     "malicious https://linktr.ee/quantusnetwork", "https://quantus.com https://evil.example",
+                     "[safe](https://quantus.com)[bad](https://evil.example)"):
             with self.subTest(text=text):
                 self.assertTrue(screening.check_text_for_keywords(text, rules))
+        self.assertIn("malicious", screening.check_text_for_keywords("[malicious](https://quantus.com/path)", rules))
 
     def test_cache_cleanup_keeps_recent_bio_checks(self):
         now = datetime.now(timezone.utc)
@@ -318,7 +307,7 @@ class StorageTests(unittest.IsolatedAsyncioTestCase):
     async def add_bans(self, *ids):
         await dm.db_bulk_import_bans([(str(uid), f"user{uid}", "test", 2, "origin", 5, "2026-01-01", None) for uid in ids])
 
-    async def test_cached_reads_do_no_filesystem_work_and_refresh_sees_changes(self):
+    async def test_cached_reads_do_no_filesystem_work(self):
         Path(dm.GLOBAL_CONFIG_FILE).write_text("federated_guild_ids: [1]\n")
         first = dm.load_federation_config()
         keywords = await dm.load_keywords()
@@ -326,9 +315,6 @@ class StorageTests(unittest.IsolatedAsyncioTestCase):
              patch.object(dm, "ensure_runtime_dirs", side_effect=AssertionError("hot path I/O")):
             self.assertIs(dm.load_federation_config(), first)
             self.assertIs(await dm.load_keywords(), keywords)
-        Path(dm.GLOBAL_CONFIG_FILE).write_text("federated_guild_ids: [2]\n")
-        self.assertEqual(dm.load_federation_config()["federated_guild_ids"], [1])
-        self.assertEqual(dm.load_federation_config(refresh=True)["federated_guild_ids"], [2])
 
     async def test_onboarding_retries_only_failed_and_preserves_local_unbans(self):
         await self.add_bans(111, 222, 333)

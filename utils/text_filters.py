@@ -90,10 +90,13 @@ def check_text_for_keywords(text_to_check: str, ruleset: dict, regex_source_labe
     if not text_to_check or not ruleset:
         return []
 
-    text_to_check = exclude_trusted_urls(text_to_check, ruleset.get("whitelisted_domains_regex", []))
-
     substring_keywords = ruleset.get("substring", []) + ruleset.get("simple_keywords", [])
     smart_keywords = ruleset.get("smart", [])
+    regex_patterns = ruleset.get("regex_patterns", [])
+    if not (substring_keywords or smart_keywords or regex_patterns):
+        return []
+
+    text_to_check = exclude_trusted_urls(text_to_check, ruleset.get("whitelisted_domains_regex", []))
     triggered = []
     if substring_keywords or smart_keywords:
         normalized_source = unidecode(text_to_check)
@@ -110,7 +113,7 @@ def check_text_for_keywords(text_to_check: str, ruleset: dict, regex_source_labe
                 _remember_excerpt(evidence, keyword, normalized_source, *match.span())
 
     triggered.extend(test_text_against_regex(
-        text_to_check, ruleset.get("regex_patterns", []), regex_source_label, evidence=evidence,
+        text_to_check, regex_patterns, regex_source_label, evidence=evidence,
     ))
 
     return list(dict.fromkeys(triggered))

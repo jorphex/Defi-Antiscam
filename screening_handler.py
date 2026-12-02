@@ -453,6 +453,9 @@ async def screen_bio(bot: 'AntiScamBot', message: discord.Message, keywords_data
     key = (member.guild.id, member.id)
     if key in bot.bio_check_cache and started_at - bot.bio_check_cache[key] < BIO_CHECK_INTERVAL:
         return None
+    if not any(has_text_rules(rules.get("bio_and_message_keywords", {}))
+               for rules in _guild_rules(keywords_data, member.guild.id)):
+        return None
     # Set before awaiting so concurrent messages share this lookup.
     bot.bio_check_cache[key] = started_at
     bio = getattr(getattr(member, "_user", None), "bio", None)
@@ -462,8 +465,10 @@ async def screen_bio(bot: 'AntiScamBot', message: discord.Message, keywords_data
         except DISCORD_REQUEST_ERRORS:
             logger.warning("Could not fetch the bio of %s", member.id, exc_info=True)
             return None
+        if not bio:
+            return None
         keywords_data = await data_manager.load_keywords() or {}
-    if not bio or not should_screen_member(bot, member):
+    if not should_screen_member(bot, member):
         return None
 
     hits = _content_triggers(bio, member.guild.id, keywords_data)

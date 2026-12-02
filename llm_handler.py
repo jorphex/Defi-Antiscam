@@ -65,21 +65,18 @@ async def get_llm_verdict(bot: 'AntiScamBot', member: discord.Member, content_ty
             "--- END DATA PACKET ---"
         )
 
-        async def request():
-            async with bot.llm_semaphore:
-                return await bot.llm_client.aio.models.generate_content(
-                    model="gemini-3.5-flash-lite",
-                    contents=user_prompt,
-                    config=types.GenerateContentConfig(
-                        system_instruction=bot.system_prompt,
-                        response_mime_type="application/json",
-                        response_schema=AnalysisResult,
-                        temperature=0.0
-                    )
+        # Includes queue time so overload falls back to the existing manual alert.
+        async with asyncio.timeout(LLM_TIMEOUT_SECONDS), bot.llm_semaphore:
+            response = await bot.llm_client.aio.models.generate_content(
+                model="gemini-3.5-flash-lite",
+                contents=user_prompt,
+                config=types.GenerateContentConfig(
+                    system_instruction=bot.system_prompt,
+                    response_mime_type="application/json",
+                    response_schema=AnalysisResult,
+                    temperature=0.0
                 )
-
-        # Includes queue time: overloaded requests fall back to the already-visible manual alert.
-        response = await asyncio.wait_for(request(), timeout=LLM_TIMEOUT_SECONDS)
+            )
 
         verdict = response.parsed
         if verdict is None:

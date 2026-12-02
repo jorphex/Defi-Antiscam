@@ -17,7 +17,7 @@ from config import logger
 from ui.views import AnnouncementModal, ConfirmRegexEditView, ConfirmRunView
 
 
-from utils.helpers import get_delete_days_for_guild
+from utils.helpers import get_delete_days_for_guild, is_banned
 
 if TYPE_CHECKING:
     from antiscam import AntiScamBot
@@ -392,7 +392,7 @@ class OwnerCommands(commands.Cog):
         """
         await interaction.response.defer(ephemeral=True)
 
-        fed_bans = await data_manager.db_get_all_bans()
+        fed_bans = await data_manager.db_get_origin_bans()
 
         if not fed_bans:
             await interaction.followup.send("The federated ban list is empty. No action needed.", ephemeral=True)
@@ -411,14 +411,11 @@ class OwnerCommands(commands.Cog):
 
         progress_message = await interaction.channel.send("🔍 **Sync starting...** Checking ban list against origin servers.")
         
-        checked_count = 0
         missing_bans_applied = 0
         errors = 0
         update_interval = 25
 
-        for user_id_str, ban_data in fed_bans.items():
-            checked_count += 1
-            origin_guild_id = ban_data.get("origin_guild_id")
+        for checked_count, (user_id_str, origin_guild_id, revision) in enumerate(fed_bans, 1):
             if not origin_guild_id:
                 continue
 
@@ -430,21 +427,16 @@ class OwnerCommands(commands.Cog):
             user_obj = discord.Object(id=int(user_id_str))
 
             try:
-                await origin_guild.fetch_ban(user_obj)
-                # User is correctly banned, do nothing.
-            except discord.NotFound:
-                # BAN IS MISSING! APPLY IT.
-                logger.warning(f"Sync: Found missing ban for user {user_id_str} in origin guild {origin_guild.name}. Applying now.")
-                try:
-                    reason = f"[SYNC ACTION] Applying missing ban from original command. Original reason: {ban_data.get('reason', 'N/A')}"
-                    delete_seconds = get_delete_days_for_guild(self.bot, origin_guild) * 86400
-                    await origin_guild.ban(user_obj, reason=reason[:512], delete_message_seconds=delete_seconds)
-                    missing_bans_applied += 1
-                except Exception as e:
-                    logger.error(f"Sync: FAILED to apply missing ban for {user_id_str} in {origin_guild.name}: {e}")
-                    errors += 1
-            except Exception as e:
-                logger.error(f"Sync: An unexpected error occurred checking ban for {user_id_str} in {origin_guild.name}: {e}")
+                if not await is_banned(origin_guild, user_obj):
+                    async with data_manager.ban_action_lock(user_obj.id):
+                        # The confirmation and remote lookup can outlast the ban they observed.
+                        if record := await data_manager.db_get_ban(user_obj.id, expected_revision=revision):
+                            reason = f"[SYNC ACTION] Applying missing ban from original command. Original reason: {record['reason']}"
+                            delete_seconds = get_delete_days_for_guild(self.bot, origin_guild) * 86400
+                            await origin_guild.ban(user_obj, reason=reason[:512], delete_message_seconds=delete_seconds)
+                            missing_bans_applied += 1
+            except Exception:
+                logger.exception("Could not sync ban for %s in %s", user_id_str, origin_guild.name)
                 errors += 1
 
             if checked_count % update_interval == 0:

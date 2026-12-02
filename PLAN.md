@@ -43,3 +43,11 @@ Keep the reproduced config, screening, and federation behavior. Remove repeated 
 - [x] Fold three unit tests into existing Discord scenarios and remove overlapping cases. Keep isolated coverage for bio expiry, protected-target lookup failures, and other distinct behavior.
 - [x] Verify both Discord versions, Telegram integration, 31 unit tests, 56 moderation replays, Ruff, and the final diff. Results are in `/tmp/antiscam-loop-cleanup.hoD1yE/artifacts/results.json`.
 - [x] Share YAML reload validation across both views and run the legacy flood E2E case once. Seven before-and-after replays matched, both Discord integrations and 31 unit tests passed, and keeping the legacy map made the retained test fail. Results are in `/tmp/antiscam-yaml-reload-cleanup.CXDSqJ/artifacts/results.json`.
+
+## Remove repeated work from screening and config reads
+
+- [x] Pin the offline baseline. Compare Discord profile requests, origin sync query results and memory, whitelist lookups, and Telegram emoji counting on equivalent workloads.
+- [x] Route refreshes through `reload_config`. Discord E2E and the 31 unit tests passed. Origin sync returned identical rows in the same order with 85% less peak Python memory in the 30,000-row replay.
+- [x] Skip profile, URL, and emoji work when no rule or output needs it. The offline replays preserved matching evidence and reduced no-rule bio lookups from 200 to zero. Both integrations and the LLM deadline tests passed.
+- [x] Consolidate URL, authorization, and reload coverage. The offline Discord and Telegram suites, 30 unit tests, Ruff, and the final diff review passed. Removing the bio guard made the retained E2E check fail. Results are in `/tmp/antiscam-focused-cleanup.BT2E6L/artifacts/results.json`.
+- [x] Bind origin sync to the active ban revision and serialize writes with unbans. Eight replays passed on both Discord versions, including withdrawn and replaced bans. The updated E2E scenario failed on the starting code. Both integrations, 30 unit tests, and Ruff passed. Results are in `/tmp/antiscam-origin-sync-fix.IijYaK/artifacts/results.json`.

@@ -447,7 +447,7 @@ async def verify_screening_events(evidence):
     scan = interaction(bot, guild=guild)
     progress = NS(edit=AsyncMock())
     scan.channel = NS(send=AsyncMock(return_value=progress))
-    with patch.object(dm, "load_keywords", new_callable=AsyncMock, return_value={}):
+    with patch.object(dm, "load_keywords", new_callable=AsyncMock, return_value={}) as load_rules:
         await cog.on_member_join(author)
         alert_channel.send.assert_awaited_once()
         assert alert_channel.send.await_args.kwargs["embed"].title == "🚨 Flagged User (Malicious Server Badge)"
@@ -460,8 +460,14 @@ async def verify_screening_events(evidence):
         bot.fetch_user.reset_mock()
         await cog.on_member_join(author)
         await run_full_scan(bot, scan)
+        author._user.bio = None
+        bot.bio_check_cache.clear()
+        load_rules.return_value = {"global_keywords": {
+            "bio_and_message_keywords": {"whitelisted_domains_regex": [r"trusted\.example"]},
+        }}
+        await cog.on_message(message("ordinary chat", 1))
         bot.fetch_user.assert_not_awaited()
-    evidence["screening_without_keywords"] = "Joins and full scans still flagged badge IDs and master bans with an empty rules cache"
+    evidence["screening_without_keywords"] = "Badge and master-ban checks still ran, and a message without bio rules skipped the profile lookup"
 
     server_path = Path(dm.SERVERS_CONFIG_DIR) / "1.yaml"
     saved_server, saved_global = server_path.read_bytes(), global_path.read_bytes()
@@ -708,15 +714,18 @@ async def verify_flood_overrides(evidence):
     ):
         assert dm.load_federation_config()["federated_guild_ids"] == [1, 3]
         write_server(2, "flood_detection: {enabled: false}\n")
-        assert dm.load_federation_config(refresh=True)["federated_guild_ids"] == [1, 2, 3]
+        config, _, _ = await dm.reload_config()
+        assert config["federated_guild_ids"] == [1, 2, 3]
         duplicate.unlink()
         (servers / "2.yaml").unlink()
-        assert dm.load_federation_config(refresh=True)["federated_guild_ids"] == [1, 3]
+        config, _, _ = await dm.reload_config()
+        assert config["federated_guild_ids"] == [1, 3]
     write_server(2, "flood_detection: {enabled: false}\n")
     evidence["cold_config_scope"] = "Cold startup excluded the rejected guild, and repair and deletion changed membership"
 
     now = datetime.now(timezone.utc)
-    bot = NS(config=dm.load_federation_config(refresh=True), message_history={}, bio_check_cache={},
+    config, _, _ = await dm.reload_config()
+    bot = NS(config=config, message_history={}, bio_check_cache={},
              fetch_user=AsyncMock(return_value=NS(bio=None)), llm_client=None, user=NS(id=55), get_guild=lambda _id: None)
     cog = EventListeners(bot)
     alerts = {}
@@ -989,8 +998,13 @@ async def verify_flood_overrides(evidence):
 
 
 async def verify_run_confirmations(evidence):
+    await dm.init_db()
+    await dm.db_add_ban(123, "Current", "Fixture ban", 1, "Test", 77, "2026-01-01")
     for command in (ModCommands.scanallmembers, OwnerCommands.zsync_origin_bans):
         for first in ("Confirm", "Cancel"):
+            origin_sync = command is OwnerCommands.zsync_origin_bans
+            if origin_sync:
+                await dm.db_add_ban(456, "Withdrawn", "Fixture appeal", 1, "Test", 77, "2026-01-01")
             event = interaction()
             guild = event.guild
             guild.member_count = 1
@@ -1002,6 +1016,8 @@ async def verify_run_confirmations(evidence):
             clicks = []
 
             async def prompt(*args, view, **kwargs):
+                if origin_sync:
+                    assert await dm.db_remove_ban(456)
                 buttons = sorted(view.children, key=lambda button: not button.label.startswith(first))
                 for button in buttons:
                     click = interaction()
@@ -1012,9 +1028,7 @@ async def verify_run_confirmations(evidence):
 
             event.response.send_message.side_effect = prompt
             event.followup.send.side_effect = prompt
-            with patch("screening_handler.run_full_scan", new_callable=AsyncMock) as scan, patch.object(
-                dm, "db_get_all_bans", new_callable=AsyncMock, return_value={"123": {"origin_guild_id": guild.id}}
-            ):
+            with patch("screening_handler.run_full_scan", new_callable=AsyncMock) as scan:
                 if command is ModCommands.scanallmembers:
                     await command.callback(ModCommands(bot), event)
                 else:
@@ -1022,11 +1036,15 @@ async def verify_run_confirmations(evidence):
                 await asyncio.gather(*dispatched, *bot.active_scans.values())
 
             assert scan.await_count + guild.ban.await_count == (first == "Confirm")
+            if origin_sync and first == "Confirm":
+                assert guild.ban.await_args.args[0].id == 123
+                assert guild.ban.await_args.kwargs["reason"].endswith("Fixture ban")
             clicks[0].response.edit_message.assert_awaited_once()
             clicks[1].response.edit_message.assert_not_awaited()
             clicks[1].response.send_message.assert_awaited_once_with("This confirmation is already closed.", ephemeral=True)
 
     evidence["run_confirmations"] = "Queued Confirm and Cancel clicks preserved the first action for scans and origin syncs"
+    evidence["origin_sync_revision"] = "Origin sync skipped the ban withdrawn while confirmation was open"
 
 
 async def verify_onboarding_cancellation(evidence):
@@ -1406,7 +1424,8 @@ async def verify(root, evidence):
 
     await verify_bulk_transport_recovery(evidence)
     await verify_flood_overrides(evidence)
-    await verify_run_confirmations(evidence)
+    with patch.object(dm, "DB_FILE", str(root / "origin-sync.db")):
+        await verify_run_confirmations(evidence)
     await verify_onboarding_cancellation(evidence)
 
 

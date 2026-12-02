@@ -278,7 +278,7 @@ def _read_server_contents() -> dict[str, bytes | None]:
 
 def _legacy_mtime(path: str) -> Optional[float]:
     try:
-        return os.path.getmtime(path) if os.path.exists(path) else None
+        return os.path.getmtime(path)
     except OSError:
         return None
 
@@ -495,14 +495,17 @@ async def init_db():
 
 # --- NEW SQLITE FUNCTIONS (Replacing Load/Save Bans) ---
 
-async def db_get_ban(user_id: int | str):
+async def db_get_ban(user_id: int | str, *, expected_revision: str | None = None):
     """
     Fetches a specific ban record from the database.
     Returns a dict or None.
     """
     async with aiosqlite.connect(DB_FILE) as db:
         db.row_factory = aiosqlite.Row
-        async with db.execute(f"SELECT {BAN_COLUMNS} FROM bans WHERE user_id = ?", (str(user_id),)) as cursor:
+        async with db.execute(
+            f"SELECT {BAN_COLUMNS} FROM bans WHERE user_id = ?1 AND (?2 IS NULL OR revision = ?2)",
+            (str(user_id), expected_revision),
+        ) as cursor:
             row = await cursor.fetchone()
             return dict(row) if row else None
 
@@ -668,18 +671,16 @@ async def db_bulk_import_bans(ban_list: list[tuple]):
         return cursor.rowcount
 
 
-def get_whitelisted_user_ids(config: Optional[dict] = None) -> set[int]:
-    if config is None:
-        config = load_federation_config()
+def get_whitelisted_user_ids(config: dict) -> set[int]:
     return set(config.get("whitelisted_user_ids", ()))
 
 
-def is_user_whitelisted(user_id: int | str, config: Optional[dict] = None) -> bool:
+def is_user_whitelisted(user_id: int | str, config: dict) -> bool:
     try:
         normalized_id = int(user_id)
     except (TypeError, ValueError):
         return False
-    return normalized_id in get_whitelisted_user_ids(config)
+    return normalized_id in config.get("whitelisted_user_ids", ())
 
 # --- CONFIG & KEYWORDS ---
 
@@ -792,13 +793,13 @@ def _load_federation_snapshot(snapshot: _YamlSnapshot | None) -> tuple[dict | No
     return None, revision
 
 
-def load_federation_config(*, refresh: bool = False) -> dict:
-    if _config_cache is not None and not refresh:
+def load_federation_config() -> dict:
+    if _config_cache is not None:
         return _config_cache
     ensure_runtime_dirs()
     snapshot, can_refresh = _read_yaml_snapshot()
     if not can_refresh:
-        return {} if _config_cache is None else _config_cache
+        return {}
     config, _ = _load_federation_snapshot(snapshot)
     return {} if config is None else config
 
@@ -960,13 +961,13 @@ def _load_keyword_snapshot(snapshot: _YamlSnapshot | None) -> dict | None:
     return None
 
 
-async def load_keywords(*, refresh: bool = False) -> dict | None:
+async def load_keywords() -> dict | None:
     async with config_lock:
-        if _keywords_cache is not None and not refresh:
+        if _keywords_cache is not None:
             return _keywords_cache
         ensure_runtime_dirs()
         snapshot, can_refresh = _read_yaml_snapshot()
-        return _load_keyword_snapshot(snapshot) if can_refresh else _keywords_cache
+        return _load_keyword_snapshot(snapshot) if can_refresh else None
 
 
 @dataclass(frozen=True)
@@ -1099,13 +1100,9 @@ async def db_search_bans(query: str, *, limit: int = 5, offset: int = 0):
             rows = await cursor.fetchall()
         return [(row["user_id"], dict(row)) for row in rows], total
 
-async def db_get_all_bans():
-    """Fetches ALL bans. Use carefully for Onboarding. Returns dict {id: data}."""
+async def db_get_origin_bans():
     async with aiosqlite.connect(DB_FILE) as db:
-        db.row_factory = aiosqlite.Row
-        async with db.execute(f"SELECT {BAN_COLUMNS} FROM bans") as cursor:
-            rows = await cursor.fetchall()
-            return {row['user_id']: dict(row) for row in rows}
+        return await db.execute_fetchall("SELECT user_id, origin_guild_id, revision FROM bans")
 
 
 async def record_onboarding_unban(guild_id: int, user_id: int) -> None:

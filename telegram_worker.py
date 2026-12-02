@@ -263,12 +263,12 @@ class TelegramScreening:
             return any(rules["simple_keywords"] or rules["regex_patterns"] or rules.get("url_regex_patterns")
                        for _, rules in field_rules[field])
 
-        check_content = has_content_rules("message")
+        check_content = message is not None and has_content_rules("message")
         check_bio = settings.bios and not channel and has_content_rules("bio")
-        emoji_count = custom_emoji_count(message, rich)
         threshold = settings.custom_emoji_threshold
-        emoji_trigger = threshold > 0 and emoji_count >= threshold
-        if not (check_name or (message is not None and check_content) or check_bio or emoji_trigger):
+        emoji_count = custom_emoji_count(message, rich) if threshold else None
+        emoji_trigger = emoji_count is not None and emoji_count >= threshold
+        if not (check_name or check_content or check_bio or emoji_trigger):
             decision.update(verdict="skipped", skip_reason="no_applicable_rules")
             return
         if not channel and settings.skip_admins:
@@ -280,7 +280,7 @@ class TelegramScreening:
         fields = {}
         if check_name and name.strip():
             fields["name"] = name
-        if message is not None and (check_content or emoji_trigger):
+        if check_content or emoji_trigger:
             # Hidden clickable text must not conceal the URL target from screening.
             links = [entity.url for entity in message_entities(message)
                      if entity.type == MessageEntity.TEXT_LINK and entity.url]
@@ -331,7 +331,7 @@ class TelegramScreening:
             "user_id": actor.id, "actor_type": "channel" if channel else "user", "name": clip(name, 200),
             "event": event, "message_id": message.message_id if message else None,
             "admin_status": decision["admin_status"], "bio_status": bio_status, "matches": matches,
-            "custom_emoji_count": emoji_count,
+            "custom_emoji_count": emoji_count if emoji_count is not None else custom_emoji_count(message, rich),
             "evidence": {field: alert_excerpt(fields[field], excerpts[field]) for field in matches},
             **message_context(message, rich),
         }
