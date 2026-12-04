@@ -1366,7 +1366,9 @@ async def verify(root, evidence):
             route = '/listing' if parts.netloc == 'api.github.com' else '/raw/'+parts.path.rsplit('/', 1)[-1]
             return self.inner.get(f'http://127.0.0.1:{port}'+route)
     report = NS(send=AsyncMock())
-    sync_bot = NS(config={'log_channel_id': 1, 'whitelisted_user_ids': [555]}, get_channel=lambda cid: report)
+    notice = NS(send=AsyncMock())
+    sync_bot = NS(config={'log_channel_id': 1, 'whitelisted_user_ids': [555]},
+                  get_channel={1: report, bg.CHANNEL_ID_TO_SEND: notice}.get)
     sync = bg.BackgroundTasks(sync_bot).sync_external_bans
     try:
         with patch.object(bg, 'GITHUB_TOKEN', 'local-test'), patch.object(bg.aiohttp, 'ClientSession', LocalSession), patch.object(bg, 'IMPORT_BATCH_SIZE', 3):
@@ -1376,16 +1378,19 @@ async def verify(root, evidence):
             assert await dm.db_get_ban_count() == count_before+7
             assert await dm.db_get_ban(22) == original
             assert not await dm.db_get_ban(555) and not await dm.db_get_ban(666)
-            assert 'Partial' in report.send.await_args_list[0].kwargs['embed'].title
+            assert 'Partial' in report.send.await_args.kwargs['embed'].title
+            notice.send.assert_awaited_once()
+            assert notice.send.await_args.args[0].startswith(f'<@{bg.USER_ID_TO_PING}> ')
             await sync()
             assert await dm.db_get_ban_count() == count_before+7
-            assert '**New Users Added:** `0`' in report.send.await_args_list[-2].kwargs['embed'].description
+            assert '**New Users Added:** `0`' in report.send.await_args.kwargs['embed'].description
+            notice.send.assert_awaited_once()
             imported['mode'] = 'disconnect'
             count_before_disconnect = await dm.db_get_ban_count()
             await sync()
             added_prefix = await dm.db_get_ban_count() - count_before_disconnect
             assert 3 <= added_prefix <= 4
-            disconnected_report = report.send.await_args_list[-2].kwargs['embed']
+            disconnected_report = report.send.await_args.kwargs['embed']
             assert 'Partial' in disconnected_report.title
             assert f'**New Users Added:** `{added_prefix}`' in disconnected_report.description
             for mode in ('oversized', 'unavailable', 'empty'):
@@ -1393,10 +1398,11 @@ async def verify(root, evidence):
                 before_failed = await dm.db_get_ban_count()
                 await sync()
                 assert await dm.db_get_ban_count() == before_failed
-                assert 'Failed' in report.send.await_args_list[-2].kwargs['embed'].title
+                assert 'Failed' in report.send.await_args.kwargs['embed'].title
             imported['mode'] = 'normal'
             await sync()
             assert await dm.db_get_ban_count() == count_before_disconnect+added_prefix
+            assert notice.send.await_count == 2
             # A later SQLite failure must report already-committed rows accurately.
             async with dm.aiosqlite.connect(dm.DB_FILE) as db:
                 await db.execute("DELETE FROM bans WHERE user_id >= '2000' AND user_id <= '2006'")
@@ -1413,10 +1419,11 @@ async def verify(root, evidence):
                 await sync()
             committed = await dm.db_get_ban_count() - before_failure
             assert committed > 0 and max(flushes) <= 3
-            failed_report = report.send.await_args_list[-2].kwargs['embed']
+            failed_report = report.send.await_args.kwargs['embed']
             assert 'Failed' in failed_report.title
             assert f'New users already added: {committed}' in failed_report.description
             assert all(field.name != 'New Total Bans' for field in failed_report.fields)
+            assert notice.send.await_count == 3
     finally:
         await runner.cleanup()
     evidence['streaming_import'] = {'new_unique_records': 7, 'batch_size': 3, 'http_requests': imported['requests'], 'retry_evidence_and_exemptions': 'passed', 'disconnect_durable_prefix': added_prefix, 'oversized_line_missing_and_empty_source': 'passed', 'batch_failure_committed_additions': committed, 'observed_batch_sizes': flushes}

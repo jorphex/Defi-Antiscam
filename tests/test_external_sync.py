@@ -49,7 +49,7 @@ class ExternalSyncTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.wait_for(imported.wait(), 2)
                 await asyncio.wait_for(task, 2)
                 self.assertEqual(report.send.await_count, 2)
-                self.assertEqual(notice.send.await_count, 2)
+                notice.send.assert_awaited_once()
                 self.assertEqual([row[0] for row in importer.await_args.args[0]], ["111"])
             finally:
                 loop.cancel()

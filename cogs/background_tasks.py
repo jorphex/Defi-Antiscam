@@ -198,14 +198,14 @@ class BackgroundTasks(commands.Cog):
             except Exception:
                 logger.exception("BACKGROUND TASK: Failed to send sync report; scheduled sync remains enabled.")
 
-            try:
-                channel = self.bot.get_channel(CHANNEL_ID_TO_SEND) or await self.bot.fetch_channel(CHANNEL_ID_TO_SEND)
-                if channel:
-                    timestamp = f"<t:{int(datetime.now(timezone.utc).timestamp())}:R>"
-                    mention = f"<@{USER_ID_TO_PING}> " if new_users_added_count > 0 else ""
-                    await channel.send(f"{mention}**{summary_title}** {timestamp}\n{summary_description}")
-            except Exception:
-                logger.exception("BACKGROUND TASK: Failed to send sync notification; scheduled sync remains enabled.")
+            if new_users_added_count > 0:
+                try:
+                    channel = self.bot.get_channel(CHANNEL_ID_TO_SEND) or await self.bot.fetch_channel(CHANNEL_ID_TO_SEND)
+                    if channel:
+                        timestamp = f"<t:{int(datetime.now(timezone.utc).timestamp())}:R>"
+                        await channel.send(f"<@{USER_ID_TO_PING}> **{summary_title}** {timestamp}\n{summary_description}")
+                except Exception:
+                    logger.exception("BACKGROUND TASK: Failed to send sync notification; scheduled sync remains enabled.")
 
     @tasks.loop(seconds=60)
     async def refresh_config_cache(self):
