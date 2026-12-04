@@ -12,6 +12,7 @@ from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from functools import cached_property
+from pathlib import Path
 from time import time_ns
 from uuid import uuid4
 from weakref import WeakValueDictionary
@@ -644,7 +645,8 @@ async def db_resolve_pending_unban(user_id: int, guild_id: int, *, newer_ban_ms:
 
 async def db_get_ban_count():
     """Returns the total number of banned users."""
-    async with aiosqlite.connect(DB_FILE) as db:
+    db_uri = f"{Path(DB_FILE).resolve().as_uri()}?mode=ro"
+    async with aiosqlite.connect(db_uri, uri=True) as db:
         async with db.execute("SELECT COUNT(*) FROM bans") as cursor:
             return (await cursor.fetchone())[0]
 
@@ -889,19 +891,20 @@ async def load_sync_status():
     async with sync_status_lock:
         return _read_sync_status()
 
-def _read_fed_stats():
+def _read_fed_stats(*, strict: bool = False):
     if os.path.exists(FED_STATS_FILE):
         with open(FED_STATS_FILE, encoding="utf-8") as stream:
             try:
                 return json.load(stream)
             except json.JSONDecodeError:
-                pass
+                if strict:
+                    raise
     return {}
 
 
-async def load_fed_stats():
+async def load_fed_stats(*, strict: bool = False):
     async with stats_lock:
-        return _read_fed_stats()
+        return _read_fed_stats(strict=strict)
 
 
 async def update_fed_stats(origin_id: int, received_ids, *, unban: bool = False, count_action: bool = True):

@@ -12,6 +12,7 @@ import json
 import hashlib
 import os
 from pathlib import Path
+import socket
 import sys
 import tempfile
 from types import SimpleNamespace as NS
@@ -22,6 +23,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 import aiohttp
 from aiohttp import web
 import discord
+from discord.ext import commands
 from ruamel.yaml import YAML
 import data_manager as dm
 from cogs import background_tasks as bg
@@ -1079,6 +1081,68 @@ async def verify_onboarding_cancellation(evidence):
     evidence["onboarding_cancel"] = "Cancellation during the status read prevented onboarding and released the reservation"
 
 
+async def verify_public_stats(root, evidence):
+    socket_path = root / 'public-stats.sock'
+    stats_path = root / 'public-stats-fixture.json'
+    with patch.object(dm, 'DB_FILE', str(root / 'public #stats.db')), patch.object(dm, 'FED_STATS_FILE', str(stats_path)):
+        await dm.init_db()
+        await dm.db_add_ban(11, 'private name', 'private reason', 1, 'community', 99, '2026-01-01')
+        await dm.update_fed_stats(1, [2])
+        await dm.update_fed_stats(1, [], unban=True)
+        await dm.update_fed_stats(2, [])  # Test guild, excluded even if federated.
+        await dm.update_fed_stats(3, [])  # Former community, retained in the lifetime total.
+        with patch.dict(os.environ, PUBLIC_STATS_SOCKET='', PUBLIC_STATS_EXCLUDE_GUILD_IDS='002'):
+            async with commands.Bot(command_prefix='!', intents=discord.Intents.default()) as bot:
+                await bot.load_extension('cogs.public_stats')
+                assert not socket_path.exists()
+                await bot.unload_extension('cogs.public_stats')
+                bot.config = {'federated_guild_ids': [1, 2, 3]}
+                bot.get_guild = {1: NS(), 2: NS(), 4: NS()}.get
+                bot.is_ready = Mock(return_value=False)
+                with socket.socket(socket.AF_UNIX) as stale:
+                    stale.bind(str(socket_path))
+                os.environ['PUBLIC_STATS_SOCKET'] = str(socket_path)
+                await bot.load_extension('cogs.public_stats')
+                async with commands.Bot(command_prefix='!', intents=discord.Intents.default()) as contender:
+                    try:
+                        await contender.load_extension('cogs.public_stats')
+                    except commands.ExtensionFailed as error:
+                        assert isinstance(error.original, BlockingIOError)
+                    else:
+                        raise AssertionError('The second stats instance acquired the live socket')
+                async with aiohttp.ClientSession(connector=aiohttp.UnixConnector(path=str(socket_path))) as session:
+                    async with session.get('http://localhost/stats') as response:
+                        assert response.status == 503
+                    bot.is_ready.return_value = True
+                    async with session.get('http://localhost/stats') as response:
+                        assert response.status == 200 and response.headers['Cache-Control'] == 'no-store'
+                        first = await response.json()
+                    assert datetime.fromisoformat(first.pop('updated_at')).utcoffset() == timedelta(0)
+                    assert first == {'participating_communities': 1, 'active_bans': 1, 'federated_bans_initiated': 2}
+
+                    bot.config['federated_guild_ids'].append(4)
+                    await dm.db_bulk_import_bans([('22', 'import', 'reason', 0, 'external', 0, '2026-01-01', None)])
+                    await dm.update_fed_stats(4, [])
+                    async with session.get('http://localhost/stats') as response:
+                        updated = await response.json()
+                    updated.pop('updated_at')
+                    assert updated == {'participating_communities': 2, 'active_bans': 2, 'federated_bans_initiated': 3}
+                    async with session.post('http://localhost/stats') as response:
+                        assert response.status == 405
+                    async with session.get('http://localhost/data/stats.json') as response:
+                        assert response.status == 404
+                    missing_db = root / 'missing.db'
+                    with patch.object(dm, 'DB_FILE', str(missing_db)):
+                        async with session.get('http://localhost/stats') as response:
+                            assert response.status == 500
+                    assert not missing_db.exists()
+                    stats_path.write_text('{', encoding='utf-8')
+                    async with session.get('http://localhost/stats') as response:
+                        assert response.status == 500
+        assert not socket_path.exists()
+    evidence['public_stats'] = {'initial': first, 'updated': updated, 'private_read_only_socket': 'passed'}
+
+
 async def verify(root, evidence):
     await dm.init_db()
     global_path = Path(dm.GLOBAL_CONFIG_FILE)
@@ -1434,12 +1498,13 @@ async def verify(root, evidence):
     with patch.object(dm, "DB_FILE", str(root / "origin-sync.db")):
         await verify_run_confirmations(evidence)
     await verify_onboarding_cancellation(evidence)
+    await verify_public_stats(root, evidence)
 
 
 async def main(artifact):
     sources = (
         "data_manager.py", "ui/views.py", "cogs/background_tasks.py", "cogs/event_listeners.py", "screening_handler.py",
-        "utils/federation_handler.py", "utils/command_helpers.py", "utils/helpers.py", "cogs/mod_commands.py",
+        "utils/federation_handler.py", "utils/command_helpers.py", "utils/helpers.py", "cogs/mod_commands.py", "cogs/public_stats.py",
         "cogs/owner_commands.py", "utils/checks.py", "antiscam.py", "config.py",
         "tests/e2e/verify_tightening.py",
     )

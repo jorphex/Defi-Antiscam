@@ -6,7 +6,13 @@ import asyncio
 import config
 import data_manager
 
-EXTENSIONS = ("cogs.event_listeners", "cogs.background_tasks", "cogs.mod_commands", "cogs.owner_commands")
+EXTENSIONS = (
+    "cogs.event_listeners",
+    "cogs.background_tasks",
+    "cogs.mod_commands",
+    "cogs.owner_commands",
+    "cogs.public_stats",
+)
 
 
 class AntiScamBot(commands.Bot):
