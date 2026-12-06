@@ -12,6 +12,7 @@ from ruamel.yaml.error import YAMLError
 
 logger = logging.getLogger("antiscam.telegram")
 DATA = Path(__file__).resolve().parent / "data"
+_yaml = YAML(typ="safe")
 
 
 def _valid_regex(pattern: str) -> str:
@@ -124,14 +125,13 @@ class ConfigStore:
                 signature.append((str(path), None, None, None))
         if signature == self._signature:
             return
-        yaml = YAML(typ="safe")
         groups = {}
         loaded = {}
         duplicates = set()
         self.errors = []
         for path in paths:
             try:
-                group = GroupConfig.model_validate(yaml.load(path.read_text(encoding="utf-8")))
+                group = GroupConfig.model_validate(_yaml.load(path.read_text(encoding="utf-8")))
             except (OSError, ValueError, TypeError, YAMLError) as error:
                 self.errors.append(path.name)
                 group = self._groups_by_path.get(path)
@@ -150,7 +150,7 @@ class ConfigStore:
         global_keywords = self.global_keywords
         if any(group.enabled and group.use_global_keywords for group in groups.values()):
             try:
-                raw = yaml.load(self.global_path.read_text(encoding="utf-8"))
+                raw = _yaml.load(self.global_path.read_text(encoding="utf-8"))
                 rules = raw.get("global_keywords", {})
                 global_keywords = Keywords.model_validate({key: value for key, value in rules.items()
                                                            if key in Keywords.model_fields})

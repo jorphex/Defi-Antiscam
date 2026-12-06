@@ -6,10 +6,9 @@ import re
 import emoji
 from telegram import MessageEntity
 
-from utils.text_filters import URL_CANDIDATE
+from utils.text_filters import URL_CANDIDATE, URL_TRAILING
 
 TELEGRAM_URL = re.compile(URL_CANDIDATE.pattern + r"""|(?<![\w@.\-])tg:(?://)?[^\s<>()\[\]{}"'`]+""")
-URL_TRAILING = ".,!?;:)]}"
 
 
 def text_urls(text):

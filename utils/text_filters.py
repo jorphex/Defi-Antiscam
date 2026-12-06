@@ -41,6 +41,7 @@ def test_text_against_regex(text_to_check: str, regex_patterns: list[str], regex
 
     return triggered_patterns
 
+URL_TRAILING = ".,!?;:)]}"
 URL_CANDIDATE = re.compile(
     r"(?i)(?<![\w@.\-])(?:https?://[^\s<>()\[\]{}\"'`]+|"
     r"(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}"
@@ -55,7 +56,7 @@ def exclude_trusted_urls(text: str, domain_patterns: list[str]) -> str:
 
     def replace(match):
         token = match.group(0)
-        url = token.rstrip(".,!?;:)]}")
+        url = token.rstrip(URL_TRAILING)
         if "\\" in url:
             return token
         try:
@@ -78,7 +79,7 @@ def exclude_trusted_urls(text: str, domain_patterns: list[str]) -> str:
 
 
 def has_text_rules(ruleset: dict) -> bool:
-    return any(ruleset.get(key) for key in ("substring", "simple_keywords", "smart", "regex_patterns"))
+    return any(ruleset.get(key) for key in ("substring", "simple_keywords", "smart", "regex_patterns", "url_regex_patterns"))
 
 
 def check_text_for_keywords(text_to_check: str, ruleset: dict, regex_source_label: str | None = None,
@@ -102,10 +103,11 @@ def check_text_for_keywords(text_to_check: str, ruleset: dict, regex_source_labe
         normalized_source = unidecode(text_to_check)
         normalized_text = normalized_source.lower()
         for keyword in substring_keywords:
-            start = normalized_text.find(keyword.lower())
+            lowered = keyword.lower()
+            start = normalized_text.find(lowered)
             if start >= 0:
                 triggered.append(keyword)
-                _remember_excerpt(evidence, keyword, normalized_source, start, start + len(keyword))
+                _remember_excerpt(evidence, keyword, normalized_source, start, start + len(lowered))
         for keyword in smart_keywords:
             pattern = r'\b' + re.escape(keyword.lower()) + r'\b'
             if match := re.search(pattern, normalized_text):

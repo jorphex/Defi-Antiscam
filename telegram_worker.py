@@ -21,7 +21,7 @@ from telegram_content import (
     custom_emoji_count, inline_button_urls, message_entities, rich_content, split_urls, text_urls, without_emoji_joiners,
 )
 from telegram_recording import JsonlRecorder, event_record
-from utils.text_filters import check_text_for_keywords
+from utils.text_filters import check_text_for_keywords, has_text_rules
 
 logger = logging.getLogger("antiscam.telegram")
 _MISSING = object()
@@ -213,14 +213,15 @@ class TelegramScreening:
                     "alert_delivery": "not_attempted"}
         observed_at = observed_at or datetime.now(timezone.utc).isoformat()
         rich = None
+        context = None
         try:
             if skip_reason:
                 decision.update(verdict="skipped", skip_reason=skip_reason)
             else:
                 rich = rich_content(message)
                 # Join service-message content belongs to the inviter, not the new member.
-                await self._screen(bot, chat, actor, group, event, decision, rich,
-                                   message=None if event == "join" else message)
+                context = await self._screen(bot, chat, actor, group, event, decision, rich,
+                                             message=None if event == "join" else message)
         except (Exception, asyncio.CancelledError) as error:
             decision.update(verdict="error", error=type(error).__name__)
             raise
@@ -232,7 +233,7 @@ class TelegramScreening:
                     record = event_record(chat, actor, group, event, rich, message=message,
                                           update_id=update_id, observed_at=observed_at)
                     record.update(decision)
-                    record.update(message_context(message, rich))
+                    record.update(context if context is not None and event != "join" else message_context(message, rich))
                     record["urls"]["bio"] = text_urls(decision["bio"])
                     record["event_date"] = event_date or record["edit_date"] or record["message_date"]
                     record["recorded_at"] = datetime.now(timezone.utc).isoformat()
@@ -257,14 +258,9 @@ class TelegramScreening:
             field: [(label, rules[field]) for label, rules in rulesets]
             for field in ("name", "message", "bio")
         }
-        check_name = settings.names and any(rules["substring"] or rules["smart"] for _, rules in field_rules["name"])
-
-        def has_content_rules(field):
-            return any(rules["simple_keywords"] or rules["regex_patterns"] or rules.get("url_regex_patterns")
-                       for _, rules in field_rules[field])
-
-        check_content = message is not None and has_content_rules("message")
-        check_bio = settings.bios and not channel and has_content_rules("bio")
+        check_name = settings.names and any(has_text_rules(rules) for _, rules in field_rules["name"])
+        check_content = message is not None and any(has_text_rules(rules) for _, rules in field_rules["message"])
+        check_bio = settings.bios and not channel and any(has_text_rules(rules) for _, rules in field_rules["bio"])
         threshold = settings.custom_emoji_threshold
         emoji_count = custom_emoji_count(message, rich) if threshold else None
         emoji_trigger = emoji_count is not None and emoji_count >= threshold
@@ -326,6 +322,7 @@ class TelegramScreening:
         matches = {field: [clip(hit, 200) for hit in hits[:20]] for field, hits in decision["matches"].items()}
         decision["verdict"] = "flagged"
         decision["alert_delivery"] = "not_configured"
+        context = message_context(message, rich)
         report = {
             "platform": "telegram", "mode": "observe", "chat_id": chat.id, "group": clip(group.name, 100),
             "user_id": actor.id, "actor_type": "channel" if channel else "user", "name": clip(name, 200),
@@ -333,18 +330,18 @@ class TelegramScreening:
             "admin_status": decision["admin_status"], "bio_status": bio_status, "matches": matches,
             "custom_emoji_count": emoji_count if emoji_count is not None else custom_emoji_count(message, rich),
             "evidence": {field: alert_excerpt(fields[field], excerpts[field]) for field in matches},
-            **message_context(message, rich),
+            **context,
         }
         payload = json.dumps(report, ensure_ascii=False)
         logger.info("Telegram detection %s", payload, extra={"detection": report})
         if alerts.chat_id is None:
-            return
+            return context
         signature = None
         if bio_alert_key is not None and matches.keys() == {"bio"}:
             signature = (decision["bio"], tuple(decision["matches"]["bio"]))
             if previous_bio_alert == signature:
                 decision["alert_delivery"] = "suppressed_duplicate_bio"
-                return
+                return context
         try:
             await bot.send_message(
                 alerts.chat_id, clip(_alert_text(report), 3900),
@@ -360,6 +357,7 @@ class TelegramScreening:
             decision["alert_delivery"] = "sent"
             if signature is not None:
                 self.remember(bio_alert_key, signature, cooldown)
+        return context
 
     async def join(self, bot, chat, actor, group, date, **event_info):
         key = ("join", chat.id, actor.id, int(date.timestamp()))
