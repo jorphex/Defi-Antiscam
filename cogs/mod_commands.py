@@ -445,10 +445,8 @@ class ModCommands(commands.Cog):
             description="This clears the master ban and requests any remaining unbans in federated servers.",
             color=discord.Color.orange()
         )
-        if hasattr(user_to_unban, 'display_avatar') and user_to_unban.display_avatar:
-             confirm_embed.set_author(name=f"{user_to_unban.name} (`{user_to_unban.id}`)", icon_url=user_to_unban.display_avatar.url)
-        else:
-             confirm_embed.set_author(name=f"{user_to_unban.name} (`{user_to_unban.id}`)")
+        avatar = getattr(user_to_unban, "display_avatar", None)
+        confirm_embed.set_author(name=f"{user_to_unban.name} (`{user_to_unban.id}`)", icon_url=avatar.url if avatar else None)
         confirm_embed.add_field(name="Reason", value=f"```{reason}```", inline=False)
 
         view = ConfirmGlobalUnbanView(self.bot, interaction.user, user_to_unban, reason, target.revision)

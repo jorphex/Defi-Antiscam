@@ -30,12 +30,13 @@ def get_timeout_minutes_for_guild(bot: 'AntiScamBot', guild: discord.Guild) -> i
         str(guild.id), config.get("timeout_duration_minutes_default", 10)
     )
 
-def get_delete_days_for_guild(bot: 'AntiScamBot', guild: discord.Guild) -> int:
-    """Gets the configured message deletion days for a specific guild."""
+def get_delete_seconds_for_guild(bot: 'AntiScamBot', guild: discord.Guild) -> int:
+    """Gets the configured message deletion window in seconds for a specific guild."""
     config = bot.config
-    return config.get("delete_messages_on_ban_days_per_guild", {}).get(
+    days = config.get("delete_messages_on_ban_days_per_guild", {}).get(
         str(guild.id), config.get("delete_messages_on_ban_days_default", 1)
     )
+    return days * 86400
 
 
 def truncate_audit_reason(reason_text: str, limit: int = AUDIT_REASON_LIMIT) -> str:

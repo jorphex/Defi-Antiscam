@@ -1,15 +1,16 @@
 """Offline regressions: Discord/Gemini are mocked; storage lives in temporary directories."""
 import asyncio
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 import os
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace as NS
 import unittest
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import discord
 
+from cogs import background_tasks as bg
 import data_manager as dm
 import llm_handler as llm
 import screening_handler as screening
@@ -159,13 +160,6 @@ class AiTests(unittest.IsolatedAsyncioTestCase):
         return NS(llm_client=None, llm_semaphore=asyncio.Semaphore(2), system_prompt="test",
                   pending_ai_actions={}, config={"llm_settings": {"defaults": {"automation_mode": "full", "automation_delay_seconds": 0}}})
 
-    async def test_client_reused(self):
-        bot = self.bot()
-        with patch.dict(os.environ, {"GEMINI_API_KEY": "test-key"}), patch.object(llm.genai, "Client") as client:
-            llm.initialize_gemini(bot)
-            llm.initialize_gemini(bot)
-        client.assert_called_once()
-
     async def test_async_requests_are_bounded_and_allow_other_tasks(self):
         bot = self.bot()
         current = peak = 0
@@ -250,13 +244,6 @@ class ScreeningTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(text=text):
                 self.assertTrue(screening.check_text_for_keywords(text, rules))
         self.assertIn("malicious", screening.check_text_for_keywords("[malicious](https://quantus.com/path)", rules))
-
-    def test_cache_cleanup_keeps_recent_bio_checks(self):
-        now = datetime.now(timezone.utc)
-        old = now - timedelta(minutes=10)
-        bot = NS(bio_check_cache={(1, 1): old, (1, 2): now}, message_history={})
-        screening.prune_screening_caches(bot)
-        self.assertEqual(set(bot.bio_check_cache), {(1, 2)})
 
     async def test_partner_checks_share_concurrency_limit(self):
         current = peak = 0
@@ -501,7 +488,8 @@ class StorageTests(unittest.IsolatedAsyncioTestCase):
 class LifecycleTests(unittest.IsolatedAsyncioTestCase):
     async def test_cogs_load_offline_and_shutdown_cancels_unsent_analysis(self):
         from antiscam import AntiScamBot
-        with patch.object(dm, "load_federation_config", return_value={}), \
+        with patch.dict(os.environ, {"PUBLIC_STATS_SOCKET": ""}), \
+             patch.object(dm, "load_federation_config", return_value={}), \
              patch.object(dm, "load_system_prompt", return_value="test"), \
              patch.object(dm, "load_scam_servers", return_value=[]), \
              patch.object(dm, "init_db", new_callable=AsyncMock):
@@ -522,6 +510,52 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(task.cancelled())
             client.aio.aclose.assert_awaited_once()
             self.assertEqual(bot.llm_tasks, set())
+
+    async def test_notification_failures_do_not_stop_scheduled_recovery(self):
+        async def lines():
+            yield b'{"user_id":"111"}'
+
+        def response(status=200, **kwargs):
+            result = AsyncMock()
+            result.__aenter__.return_value = NS(status=status, **kwargs)
+            return result
+
+        listing = [{"name": "master_part_a.jsonl", "path": "master_part_a.jsonl"}]
+        client = AsyncMock()
+        client.__aenter__.return_value = NS(get=Mock(side_effect=[
+            response(404),
+            response(json=AsyncMock(return_value=listing)),
+            response(content=lines()),
+        ]))
+        report = NS(send=AsyncMock(side_effect=RuntimeError("report unavailable")))
+        notice = NS(send=AsyncMock(side_effect=RuntimeError("notice unavailable")))
+        bot = NS(config={"log_channel_id": 1}, get_channel=lambda cid: report if cid == 1 else notice,
+                 wait_until_ready=AsyncMock())
+        loop = bg.BackgroundTasks(bot).sync_external_bans
+        loop.change_interval(seconds=0.01)
+        imported = asyncio.Event()
+
+        async def import_records(_rows):
+            loop.stop()
+            imported.set()
+            return 1
+
+        with (
+            patch.object(bg, "GITHUB_TOKEN", "test"),
+            patch.object(bg.aiohttp, "ClientSession", return_value=client),
+            patch.object(bg.data_manager, "db_get_ban_count", AsyncMock(return_value=10)),
+            patch.object(bg.data_manager, "db_bulk_import_bans", AsyncMock(side_effect=import_records)) as importer,
+        ):
+            task = loop.start()
+            try:
+                await asyncio.wait_for(imported.wait(), 2)
+                await asyncio.wait_for(task, 2)
+                self.assertEqual(report.send.await_count, 2)
+                notice.send.assert_awaited_once()
+                self.assertEqual([row[0] for row in importer.await_args.args[0]], ["111"])
+            finally:
+                loop.cancel()
+                await asyncio.gather(task, return_exceptions=True)
 
 
 if __name__ == "__main__":

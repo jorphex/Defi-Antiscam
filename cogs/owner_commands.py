@@ -17,7 +17,7 @@ from config import logger
 from ui.views import AnnouncementModal, ConfirmRegexEditView, ConfirmRunView
 
 
-from utils.helpers import get_delete_days_for_guild, is_banned
+from utils.helpers import get_delete_seconds_for_guild, is_banned, truncate_audit_reason
 
 if TYPE_CHECKING:
     from antiscam import AntiScamBot
@@ -26,12 +26,6 @@ if TYPE_CHECKING:
 class OwnerCommands(commands.Cog):
     def __init__(self, bot: 'AntiScamBot'):
         self.bot = bot
-
-    @staticmethod
-    def _truncate_field(value: str, limit: int = 1000) -> str:
-        if len(value) <= limit:
-            return value
-        return value[: limit - 16] + "\n...(truncated)"
 
     def _collect_runtime_path_health(self) -> tuple[list[str], int]:
         checks = [
@@ -104,12 +98,7 @@ class OwnerCommands(commands.Cog):
                 continue
 
             perms = channel.permissions_for(bot_member)
-            missing_perms = []
-            if not perms.view_channel:
-                missing_perms.append("view_channel")
-            if not perms.send_messages:
-                missing_perms.append("send_messages")
-
+            missing_perms = [perm for perm in ("view_channel", "send_messages") if not getattr(perms, perm)]
             if missing_perms:
                 issues.append(
                     f"⚠️ {guild.name}: missing {', '.join(missing_perms)} in #{channel.name}."
@@ -162,15 +151,11 @@ class OwnerCommands(commands.Cog):
         state = data_manager.get_cache_state()
         now = datetime.now(timezone.utc)
 
-        def fmt_dt(dt):
-            if dt is None:
-                return "never"
-            return f"<t:{int(dt.timestamp())}:R>"
-
         embed = discord.Embed(title="🧭 Config Cache Status", color=discord.Color.blue(), timestamp=now)
         for key, last_reload in (("config", self.bot.last_config_reload_at),
                                  ("keywords", self.bot.last_keywords_reload_at)):
             cache = state[key]
+            reloaded = f"<t:{int(last_reload.timestamp())}:R>" if last_reload else "never"
             embed.add_field(
                 name=f"{key.capitalize()} Cache",
                 value=(
@@ -178,7 +163,7 @@ class OwnerCommands(commands.Cog):
                     f"Cache revision: `{cache['mtime']}`\n"
                     f"YAML revision: `{cache['yaml_mtime']}`\n"
                     f"Legacy mtime: `{cache['legacy_mtime']}`\n"
-                    f"Last reload: {fmt_dt(last_reload)}"
+                    f"Last reload: {reloaded}"
                 ),
                 inline=False,
             )
@@ -205,12 +190,12 @@ class OwnerCommands(commands.Cog):
         )
         embed.add_field(
             name="Paths",
-            value=self._truncate_field("\n".join(path_lines)),
+            value=truncate_audit_reason("\n".join(path_lines), 1000),
             inline=False,
         )
         embed.add_field(
             name="Background Tasks",
-            value=self._truncate_field("\n".join(task_lines)),
+            value=truncate_audit_reason("\n".join(task_lines), 1000),
             inline=False,
         )
 
@@ -222,7 +207,7 @@ class OwnerCommands(commands.Cog):
 
         embed.add_field(
             name="Alert Channels",
-            value=self._truncate_field("\n".join(alert_summary_lines)),
+            value=truncate_audit_reason("\n".join(alert_summary_lines), 1000),
             inline=False,
         )
         await interaction.followup.send(embed=embed, ephemeral=True)
@@ -431,9 +416,13 @@ class OwnerCommands(commands.Cog):
                     async with data_manager.ban_action_lock(user_obj.id):
                         # The confirmation and remote lookup can outlast the ban they observed.
                         if record := await data_manager.db_get_ban(user_obj.id, expected_revision=revision):
-                            reason = f"[SYNC ACTION] Applying missing ban from original command. Original reason: {record['reason']}"
-                            delete_seconds = get_delete_days_for_guild(self.bot, origin_guild) * 86400
-                            await origin_guild.ban(user_obj, reason=reason[:512], delete_message_seconds=delete_seconds)
+                            reason = truncate_audit_reason(
+                                f"[SYNC ACTION] Applying missing ban from original command. Original reason: {record['reason']}"
+                            )
+                            await origin_guild.ban(
+                                user_obj, reason=reason,
+                                delete_message_seconds=get_delete_seconds_for_guild(self.bot, origin_guild),
+                            )
                             missing_bans_applied += 1
             except Exception:
                 logger.exception("Could not sync ban for %s in %s", user_id_str, origin_guild.name)

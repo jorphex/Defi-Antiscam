@@ -9,7 +9,7 @@ from datetime import datetime, timezone, timedelta
 from typing import TYPE_CHECKING
 
 from utils.helpers import (
-    DISCORD_REQUEST_ERRORS, get_timeout_minutes_for_guild, get_delete_days_for_guild, truncate_audit_reason,
+    DISCORD_REQUEST_ERRORS, get_timeout_minutes_for_guild, get_delete_seconds_for_guild, truncate_audit_reason,
 )
 from utils.text_filters import check_text_for_keywords, has_text_rules
 import data_manager
@@ -102,6 +102,23 @@ def _member_result(member, embed, reason, profile=None, bio=""):
     return ScreeningResult(embed, reason, "Bio/Identity", content)
 
 
+def _alert_embed(
+    member: discord.Member,
+    title: str,
+    description: str,
+    color: discord.Color,
+    *,
+    author_name: str | None = None,
+    timestamp: datetime | None = None,
+) -> discord.Embed:
+    embed = discord.Embed(
+        title=title, description=description, color=color,
+        timestamp=timestamp or datetime.now(timezone.utc),
+    )
+    embed.set_author(name=author_name or member.name, icon_url=member.display_avatar.url)
+    return embed
+
+
 def _build_keyword_screening_result(
     member: discord.Member,
     triggered_keywords: list[str],
@@ -109,13 +126,10 @@ def _build_keyword_screening_result(
     bio: str = "",
 ) -> ScreeningResult:
     name, global_name, nickname = _member_names(member, profile)
-    embed = discord.Embed(
-        title="🚨 Flagged User",
-        description=f"{member.mention} (`{member.id}`)",
-        color=discord.Color.orange(),
-        timestamp=datetime.now(timezone.utc),
+    embed = _alert_embed(
+        member, "🚨 Flagged User", f"{member.mention} (`{member.id}`)",
+        discord.Color.orange(), author_name=nickname or global_name or name,
     )
-    embed.set_author(name=nickname or global_name or name, icon_url=member.display_avatar.url)
     bio_excerpt = bio[:1024]
     if bio_excerpt:
         embed.add_field(name="📝 Bio", value=bio_excerpt, inline=False)
@@ -239,14 +253,12 @@ async def _current_partner_bans(bot, member, previous: tuple[PartnerBan, ...]) -
 def _partner_screening_result(member, bans: tuple[PartnerBan, ...], started_at: datetime) -> ScreeningResult:
     banned_in_servers = ", ".join(ban.guild_name for ban in bans)
     reason = truncate_audit_reason(f"Flagged on join: User is banned in partner server(s): {banned_in_servers}.")
-    embed = discord.Embed(
-        title="🚨 User Banned Elsewhere",
-        description=f"**User:** {member.mention} (`{member.id}`)\n"
-                    f"This user is already banned in **{len(bans)}** other federated server(s).",
-        color=discord.Color.red(),
-        timestamp=datetime.now(timezone.utc),
+    embed = _alert_embed(
+        member, "🚨 User Banned Elsewhere",
+        f"**User:** {member.mention} (`{member.id}`)\n"
+        f"This user is already banned in **{len(bans)}** other federated server(s).",
+        discord.Color.red(),
     )
-    embed.set_author(name=member.name, icon_url=member.display_avatar.url)
     for ban in bans:
         embed.add_field(name=f"Banned In: {ban.guild_name}", value=f"```{ban.reason[:1000]}```", inline=False)
     _add_screening_latency(embed, started_at)
@@ -270,13 +282,11 @@ async def screen_member(
         timeout_reason = "Flagged: User is on the master federated ban list."
         imported_bio = ban_data.get("bio_at_import")
 
-        embed = discord.Embed(
-            title="🚨 Flagged User (Master Ban List)",
-            description=f"**User:** {member.mention} (`{member.id}`)\nThis user is on the master federated ban list.",
-            color=discord.Color.red(),
-            timestamp=datetime.now(timezone.utc)
+        embed = _alert_embed(
+            member, "🚨 Flagged User (Master Ban List)",
+            f"**User:** {member.mention} (`{member.id}`)\nThis user is on the master federated ban list.",
+            discord.Color.red(),
         )
-        embed.set_author(name=f"{member.name}", icon_url=member.display_avatar.url)
         embed.add_field(name="Original Ban Reason", value=f"```{original_reason[:1000]}```", inline=False)
         
         bio_excerpt = imported_bio[:1000] if imported_bio and imported_bio != "N/A" else ""
@@ -316,13 +326,10 @@ async def _screen_member_profile(bot, member, keywords_data, screening_started_a
     identity_source = profile if profile is not None and profile._primary_guild is not None else member
 
     if timeout_reason := _server_identity_reason(identity_source.primary_guild, scam_server_ids, identity_tags):
-        embed = discord.Embed(
-            title="🚨 Flagged User (Malicious Server Badge)",
-            description=f"{member.mention} (`{member.id}`)",
-            color=discord.Color.red(),
-            timestamp=datetime.now(timezone.utc)
+        embed = _alert_embed(
+            member, "🚨 Flagged User (Malicious Server Badge)",
+            f"{member.mention} (`{member.id}`)", discord.Color.red(),
         )
-        embed.set_author(name=f"{member.name}", icon_url=member.display_avatar.url)
         embed.add_field(name="🚩 Trigger", value=f"`{timeout_reason}`", inline=False)
         embed.add_field(name="Account Age", value=f"<t:{int(member.created_at.timestamp())}:R>", inline=True)
         _add_screening_latency(embed, screening_started_at)
@@ -437,11 +444,7 @@ def screen_message_activity(bot: 'AntiScamBot', message: discord.Message, *, edi
 
 def _message_alert(message, title, description, field, trigger, color):
     author = message.author
-    embed = discord.Embed(
-        title=title, description=f"**User:** {author.mention} (`{author.id}`)\n{description}",
-        color=color, timestamp=datetime.now(timezone.utc),
-    )
-    embed.set_author(name=author.name, icon_url=author.display_avatar.url)
+    embed = _alert_embed(author, title, f"**User:** {author.mention} (`{author.id}`)\n{description}", color)
     embed.add_field(name=field, value=f"```{message.content[:1000]}```", inline=False)
     embed.add_field(name="🚩 Trigger", value=f"`{trigger}`", inline=True)
     return embed
@@ -476,13 +479,12 @@ async def screen_bio(bot: 'AntiScamBot', message: discord.Message, keywords_data
         return None
     bio_excerpt = bio[:1000]
     trigger = _format_trigger_value(hits)
-    embed = discord.Embed(
-        title="🚨 Flagged User Bio",
-        description=(f"**User:** {member.mention} (`{member.id}`)\n"
-                     f"Their bio was flagged after a message in {message.channel.mention}."),
-        color=discord.Color.orange(), timestamp=started_at,
+    embed = _alert_embed(
+        member, "🚨 Flagged User Bio",
+        f"**User:** {member.mention} (`{member.id}`)\n"
+        f"Their bio was flagged after a message in {message.channel.mention}.",
+        discord.Color.orange(), timestamp=started_at,
     )
-    embed.set_author(name=member.name, icon_url=member.display_avatar.url)
     embed.add_field(name="📝 Flagged Bio", value=f"```{bio_excerpt}```", inline=False)
     embed.add_field(name="🚩 Trigger", value=f"`{trigger}`", inline=True)
     embed.add_field(name="Account Age", value=f"<t:{int(member.created_at.timestamp())}:R>", inline=True)
@@ -557,7 +559,8 @@ async def _ban_partner_member(bot, alert, member, partner_bans, delay):
         user_id = member.id
         async with data_manager.ban_action_lock(user_id):
             current = guild.get_member(user_id)
-            if current is None or data_manager.is_user_whitelisted(user_id, bot.config):
+            if (current is None or not should_screen_member(bot, current)
+                    or data_manager.is_user_whitelisted(user_id, bot.config)):
                 return
             bans = await _current_partner_bans(bot, current, partner_bans)
             current = guild.get_member(user_id)
@@ -567,8 +570,7 @@ async def _ban_partner_member(bot, alert, member, partner_bans, delay):
                 return
             names = ", ".join(ban.guild_name for ban in bans)
             reason = truncate_audit_reason(f"[Automated Action] Banned based on federated status in: {names} | AlertID:{alert.id}")
-            delete_seconds = get_delete_days_for_guild(bot, guild) * 86400
-            await guild.ban(current, reason=reason, delete_message_seconds=delete_seconds)
+            await guild.ban(current, reason=reason, delete_message_seconds=get_delete_seconds_for_guild(bot, guild))
         embed = alert.embeds[0]
         view = ScreeningView.with_status(embed, "🔴 Banned (Automated)", discord.Color.red(), "banned")
         await alert.edit(embed=embed, view=view)

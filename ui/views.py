@@ -10,7 +10,7 @@ import data_manager
 from utils.federation_handler import process_federated_ban, process_federated_unban
 from utils.command_helpers import MISSING_KEYWORDS, edit_regex_by_id, keyword_rules, prepare_regex_edit, regex_patterns
 from utils.checks import check_moderator, federated_ban_block_reason, moderator_denial
-from utils.helpers import DISCORD_REQUEST_ERRORS, get_delete_days_for_guild, truncate_audit_reason
+from utils.helpers import DISCORD_REQUEST_ERRORS, get_delete_seconds_for_guild, truncate_audit_reason
 from utils.text_filters import test_text_against_regex
 
 if TYPE_CHECKING:
@@ -280,7 +280,7 @@ class FederatedUnbanAlertView(ModerationAlertView):
         if target_id is None:
             return
         guild = interaction.guild
-        delete_seconds = get_delete_days_for_guild(interaction.client, guild) * 86400
+        delete_seconds = get_delete_seconds_for_guild(interaction.client, guild)
         try:
             async with data_manager.ban_action_lock(target_id):
                 if not await check_moderator(interaction, followup=True):
@@ -375,8 +375,8 @@ async def _ban_locally(bot, guild, user, reason) -> bool:
     try:
         await guild.fetch_ban(user)
     except discord.NotFound:
-        delete_seconds = get_delete_days_for_guild(bot, guild) * 86400
-        await guild.ban(user, reason=truncate_audit_reason(reason), delete_message_seconds=delete_seconds)
+        await guild.ban(user, reason=truncate_audit_reason(reason),
+                        delete_message_seconds=get_delete_seconds_for_guild(bot, guild))
         return True
     return False
 

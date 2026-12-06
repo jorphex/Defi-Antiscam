@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING
 import discord
 import data_manager
 from config import logger
-from utils.helpers import DISCORD_REQUEST_ERRORS, get_delete_days_for_guild, is_banned
+from utils.helpers import DISCORD_REQUEST_ERRORS, get_delete_seconds_for_guild, is_banned, truncate_audit_reason
 from utils.checks import federated_ban_block_reason, federated_ban_policy
 
 if TYPE_CHECKING:
@@ -79,8 +79,8 @@ async def _ban_single_guild(bot, guild_id, user, origin, reason, proactive, mode
         prefix = (f"Proactive ban initiated by {moderator.name}" if proactive and guild.id == origin.id
                   else f"Federated ban from {origin.name}")
         try:
-            await guild.ban(user, reason=f"{prefix}. Reason: {reason}"[:512],
-                            delete_message_seconds=get_delete_days_for_guild(bot, guild) * 86400)
+            await guild.ban(user, reason=truncate_audit_reason(f"{prefix}. Reason: {reason}"),
+                            delete_message_seconds=get_delete_seconds_for_guild(bot, guild))
         except discord.HTTPException as exc:
             logger.warning("Ban failed in %s: %s", guild_id, exc)
             result.failed[guild_id] = f"Discord error {exc.code} (HTTP {exc.status})"
@@ -248,7 +248,7 @@ async def process_federated_unban(bot: 'AntiScamBot', origin_guild: discord.Guil
         if state.started:
             logger.info("Removed %s from the master ban list for the unban by %s.", user_name, moderator.name)
 
-        fed_reason = f"Federated unban from {origin_guild.name}. Reason: {reason}"[:512]
+        fed_reason = truncate_audit_reason(f"Federated unban from {origin_guild.name}. Reason: {reason}")
         try:
             for guild_id in state.guild_ids:
                 if (guild_id not in bot.config.get("federated_guild_ids", [])

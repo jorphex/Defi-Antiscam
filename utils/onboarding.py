@@ -4,7 +4,7 @@ import discord
 
 import data_manager
 from config import logger
-from utils.helpers import get_delete_days_for_guild
+from utils.helpers import get_delete_seconds_for_guild, truncate_audit_reason
 
 CHUNK_SIZE = 100
 UNRESOLVED = ("pending", "failed", "applying", "review")
@@ -92,8 +92,8 @@ async def run_onboarding(bot, guild, report):
                         await finish(user_id, "skipped")
                         continue
                     try:
-                        await guild.ban(user, reason=f"Federated ban sync. Original reason: {record[0] or 'N/A'}"[:512],
-                                        delete_message_seconds=get_delete_days_for_guild(bot, guild) * 86400)
+                        await guild.ban(user, reason=truncate_audit_reason(f"Federated ban sync. Original reason: {record[0] or 'N/A'}"),
+                                        delete_message_seconds=get_delete_seconds_for_guild(bot, guild))
                     except discord.HTTPException as exc:
                         # 5xx responses can be ambiguous: verify on resume instead of replaying.
                         await finish(user_id, "review" if exc.status >= 500 else "failed")

@@ -430,7 +430,7 @@ async def init_db():
     """Initializes the SQLite database and creates the table if missing."""
     ensure_runtime_dirs()
     async with aiosqlite.connect(DB_FILE) as db:
-        await db.execute("""
+        await db.executescript("""
             CREATE TABLE IF NOT EXISTS bans (
                 user_id TEXT PRIMARY KEY,
                 username TEXT,
@@ -442,9 +442,7 @@ async def init_db():
                 bio_at_import TEXT,
                 revision TEXT NOT NULL,
                 activated_at_ms INTEGER NOT NULL
-            )
-        """)
-        await db.executescript("""
+            );
             CREATE TABLE IF NOT EXISTS pending_unbans (
                 user_id TEXT NOT NULL,
                 guild_id TEXT NOT NULL,
@@ -698,20 +696,10 @@ def _legacy_federation_config(document: dict) -> dict:
     config = document.copy()
     # The per-server map is built from validated server YAML.
     config.pop("flood_detection_per_guild", None)
-    if isinstance(flood := config.get("flood_detection"), dict):
-        flood = flood.copy()
-        if "enabled" in flood:
-            flood["enabled"] = FloodDetectionModel.model_validate(
-                {"enabled": flood["enabled"]}, context={"source": LEGACY_CONFIG_FILE},
-            ).enabled
-        for key in FLOOD_NUMBER_FIELDS:
-            if key in flood and not _valid_flood_number(key, flood[key]):
-                del flood[key]
-                logger.warning("Ignoring invalid flood detection %s in %s", key, LEGACY_CONFIG_FILE)
-        config["flood_detection"] = flood
-    elif "flood_detection" in config:
-        del config["flood_detection"]
-        logger.warning("Ignoring invalid flood detection section in %s", LEGACY_CONFIG_FILE)
+    if "flood_detection" in config:
+        config["flood_detection"] = FloodDetectionModel.model_validate(
+            config["flood_detection"], context={"source": LEGACY_CONFIG_FILE},
+        ).model_dump(exclude_unset=True)
     return config
 
 
@@ -870,14 +858,14 @@ async def set_whitelisted_user(
 
 
 def load_scam_servers() -> list[int]:
-    if not os.path.exists(SCAM_SERVERS_FILE):
-        logger.warning(f"{SCAM_SERVERS_FILE} not found.")
+    try:
+        with open(SCAM_SERVERS_FILE, encoding="utf-8") as stream:
+            return json.load(stream)
+    except FileNotFoundError:
+        logger.warning("%s not found.", SCAM_SERVERS_FILE)
         return []
-    with open(SCAM_SERVERS_FILE, 'r') as f:
-        try:
-            return json.load(f)
-        except json.JSONDecodeError:
-            return []
+    except json.JSONDecodeError:
+        return []
 
 def _read_sync_status():
     try:
@@ -892,14 +880,15 @@ async def load_sync_status():
         return _read_sync_status()
 
 def _read_fed_stats(*, strict: bool = False):
-    if os.path.exists(FED_STATS_FILE):
+    try:
         with open(FED_STATS_FILE, encoding="utf-8") as stream:
-            try:
-                return json.load(stream)
-            except json.JSONDecodeError:
-                if strict:
-                    raise
-    return {}
+            return json.load(stream)
+    except FileNotFoundError:
+        return {}
+    except json.JSONDecodeError:
+        if strict:
+            raise
+        return {}
 
 
 async def load_fed_stats(*, strict: bool = False):
@@ -1080,11 +1069,12 @@ def get_cache_revisions():
 
 
 def load_system_prompt() -> str:
-    if not os.path.exists(SYSTEM_PROMPT_FILE):
-        logger.error(f"CRITICAL: {SYSTEM_PROMPT_FILE} not found.")
+    try:
+        with open(SYSTEM_PROMPT_FILE, encoding="utf-8") as stream:
+            return stream.read()
+    except FileNotFoundError:
+        logger.error("CRITICAL: %s not found.", SYSTEM_PROMPT_FILE)
         return "Classify the user's message as MALICIOUS, SUSPICIOUS, or SAFE."
-    with open(SYSTEM_PROMPT_FILE, 'r', encoding='utf-8') as f:
-        return f.read()
 
 async def db_search_bans(query: str, *, limit: int = 5, offset: int = 0):
     """Fetch a bounded, deterministic page and its current total match count."""
