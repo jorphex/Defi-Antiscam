@@ -535,8 +535,26 @@ async def verify_screening_events(evidence):
     reply.delete.assert_not_awaited()
     author.timeout.assert_not_awaited()
     server_path.write_bytes(saved_server)
-    await dm.reload_config()
-    evidence["screening_policy_changes"] = "A scan reload, a completed unban, and a bio reload preserved current screening decisions"
+    base_config, _, _ = await dm.reload_config()
+    bot.config = {**base_config, "whitelisted_user_ids": [author.id]}
+    bot.llm_client = None
+    author.roles, author.nick = [], "global-spam"
+    bot.fetch_user.reset_mock()
+    author.timeout.reset_mock()
+    alert_channel.send.reset_mock()
+    scan.channel.send.side_effect = None
+    scan.channel.send.return_value = progress
+    await run_full_scan(bot, scan)
+    assert "**0** flagged" in progress.edit.await_args.kwargs["content"]
+    bot.fetch_user.assert_not_awaited()
+    author.timeout.assert_not_awaited()
+    await cog.on_message(message("spam", 2))
+    alert_channel.send.assert_awaited_once()
+    wl_fields = {f.name: f.value for f in alert_channel.send.await_args.kwargs["embed"].fields}
+    assert "⚪ Global Whitelist" in wl_fields
+    author.nick = None
+    bot.config = base_config
+    evidence["screening_policy_changes"] = "A scan reload, a completed unban, a bio reload, and whitelisted scan/alert handling verified"
 
 
 async def verify_bulk_transport_recovery(evidence):

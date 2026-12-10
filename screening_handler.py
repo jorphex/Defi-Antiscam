@@ -344,9 +344,11 @@ async def _screen_member_profile(bot, member, keywords_data, screening_started_a
 
 
 async def screen_current_member(
-    bot: 'AntiScamBot', member: discord.Member, *, verify_membership: bool = False,
+    bot: 'AntiScamBot', member: discord.Member, *, verify_membership: bool = False, skip_whitelisted: bool = False,
 ) -> tuple[discord.Member, ScreeningResult] | None:
-    while should_screen_member(bot, member):
+    while should_screen_member(bot, member) and not (
+        skip_whitelisted and data_manager.is_user_whitelisted(member.id, bot.config)
+    ):
         keywords = await data_manager.load_keywords() or {}
         config, scam_server_ids = bot.config, bot.scam_server_ids
         started_at = datetime.now(timezone.utc)
@@ -529,6 +531,12 @@ async def enforce_screening(bot, member, result, channel, *, message=None):
         return
 
     embed = result.embed
+    if data_manager.is_user_whitelisted(member.id, bot.config):
+        embed.add_field(
+            name="⚪ Global Whitelist",
+            value="User is on the global whitelist (protected from federated bans).",
+            inline=False,
+        )
     embed.add_field(name="Status", value=" ".join([*status, "Awaiting review..."]), inline=True)
     embed.set_footer(text=f"User ID: {member.id}")
     view = ScreeningView()
@@ -599,7 +607,7 @@ async def run_full_scan(bot: 'AntiScamBot', interaction: discord.Interaction):
         members = guild.members
         progress = await interaction.channel.send(f"🔍 Scan initiated for {len(members)} members in **{guild.name}**.")
         for checked, member in enumerate(members, 1):
-            if screened := await screen_current_member(bot, member):
+            if screened := await screen_current_member(bot, member, skip_whitelisted=True):
                 member, result = screened
                 flagged += 1
                 result.content_type = "Bio/Identity (Scan)"
