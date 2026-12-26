@@ -536,25 +536,35 @@ async def verify_screening_events(evidence):
     author.timeout.assert_not_awaited()
     server_path.write_bytes(saved_server)
     base_config, _, _ = await dm.reload_config()
-    bot.config = {**base_config, "whitelisted_user_ids": [author.id]}
+    bot.config = base_config
+    whitelisted_config = {**base_config, "whitelisted_user_ids": [author.id]}
+    load_keywords = dm.load_keywords
+
+    async def whitelist_during_keyword_load():
+        bot.config = whitelisted_config
+        return await load_keywords()
+
     bot.llm_client = None
     author.roles, author.nick = [], "global-spam"
+    bot.fetch_user.side_effect = None
     bot.fetch_user.reset_mock()
     author.timeout.reset_mock()
     alert_channel.send.reset_mock()
     scan.channel.send.side_effect = None
     scan.channel.send.return_value = progress
-    await run_full_scan(bot, scan)
+    with patch.object(dm, "load_keywords", side_effect=whitelist_during_keyword_load):
+        await run_full_scan(bot, scan)
     assert "**0** flagged" in progress.edit.await_args.kwargs["content"]
     bot.fetch_user.assert_not_awaited()
     author.timeout.assert_not_awaited()
+    alert_channel.send.assert_not_awaited()
     await cog.on_message(message("spam", 2))
     alert_channel.send.assert_awaited_once()
     wl_fields = {f.name: f.value for f in alert_channel.send.await_args.kwargs["embed"].fields}
     assert "⚪ Global Whitelist" in wl_fields
     author.nick = None
     bot.config = base_config
-    evidence["screening_policy_changes"] = "A scan reload, a completed unban, a bio reload, and whitelisted scan/alert handling verified"
+    evidence["screening_policy_changes"] = "Scan and bio reloads, a completed unban, and a whitelist update during keyword loading verified"
 
 
 async def verify_bulk_transport_recovery(evidence):

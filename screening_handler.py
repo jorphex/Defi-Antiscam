@@ -349,8 +349,11 @@ async def screen_current_member(
     while should_screen_member(bot, member) and not (
         skip_whitelisted and data_manager.is_user_whitelisted(member.id, bot.config)
     ):
+        config = bot.config
         keywords = await data_manager.load_keywords() or {}
-        config, scam_server_ids = bot.config, bot.scam_server_ids
+        if bot.config is not config:
+            continue
+        scam_server_ids = bot.scam_server_ids
         started_at = datetime.now(timezone.utc)
         result = await screen_member(bot, member, keywords)
         screened_profile = _member_profile_evidence(member) if result is not None else None
